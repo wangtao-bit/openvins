@@ -45,6 +45,9 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 #include <tf2_ros/transform_broadcaster.h>
 
+#include "utils/sensor_data.h"
+#include <condition_variable>
+#include <thread>
 #include <atomic>
 #include <fstream>
 #include <memory>
@@ -109,6 +112,8 @@ public:
    * @brief After the run has ended, print results
    */
   void visualize_final();
+  ~ROS2Visualizer();
+  void stop_ordered();
 
   /// Callback for inertial information
   void callback_inertial(const sensor_msgs::msg::Imu::SharedPtr msg);
@@ -168,6 +173,10 @@ protected:
   // For path viz
   std::vector<geometry_msgs::msg::PoseStamped> poses_imu;
 
+  // The ordered worker owns this bounded, sampled trail for real-time RViz.
+  std::deque<geometry_msgs::msg::PoseStamped> live_path;
+  double last_path_sample = -1;
+
   // Groundtruth infomation
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_pathgt;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_posegt;
@@ -190,6 +199,18 @@ protected:
   /// a nice feature to have for general robustness to bad camera drivers.
   std::deque<ov_core::CameraData> camera_queue;
   std::mutex camera_queue_mtx;
+
+  // Opt-in single estimator owner. The ROS callbacks only enqueue measurements.
+  void ordered_loop();
+  void ordered_fault(const char *reason); // caller holds camera_queue_mtx
+  bool ordered = false, ordered_stop = false;
+  std::thread ordered_worker;
+  std::condition_variable ready;
+  std::deque<ov_core::ImuData> imu_queue;
+  double fixed_offset = 0, newest_imu = -1, newest_cam = -1;
+  size_t imu_count = 0, cam_count = 0, frames_done = 0, imu_fed = 0, max_depth = 0, overload_skips = 0;
+  double largest_imu_gap = 0, cam_tokens = 3, prev_pair_time = -1;
+  size_t rate_skips = 0, skew_skips = 0;
 
   // Last camera message timestamps we have received (mapped by cam id)
   std::map<int, double> camera_last_timestamp;

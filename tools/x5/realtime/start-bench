@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Start read-only sensor links + the estimator (no PX4 input commands).
+set -eo pipefail
+r=$(cd -- "$(dirname -- "$0")" && pwd)
+if systemctl --user is-active --quiet x5-openvins.service; then echo '先停旧版：systemctl --user stop x5-openvins.service' >&2; exit 1; fi
+[[ -c /dev/serial/by-id/usb-3D_Robotics_PX4_FMU_v5.x_0-if00 ]] || { echo '未找到 PX4 USB 串口' >&2; exit 1; }
+systemctl --user is-active --quiet x5-px4-dds-agent.service || systemd-run --user --unit=x5-px4-dds-agent --collect "$HOME/uav-usb-dds/start-agent"
+systemctl --user start x5-stereo-camera.service
+systemctl --user is-active --quiet x5-openvins-rt.service || systemd-run --user --unit=x5-openvins-rt --collect --property=KillSignal=SIGINT "$r/run-live"
+echo '查看本次节点日志：journalctl --user -b -u x5-openvins-rt -n 50 -f -o cat'

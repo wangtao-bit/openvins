@@ -84,11 +84,22 @@ int main(int argc, char **argv) {
   VioManagerOptions params;
   params.print_and_load(parser);
   params.use_multi_threading_subs = true;
+#if ROS_AVAILABLE == 2
+  bool ordered = false;
+  node->get_parameter_or("ordered_stereo", ordered, false);
+  if (ordered) {
+    if (params.state_options.num_cameras != 2 || params.state_options.do_calib_camera_timeoffset)
+      throw std::invalid_argument("ordered_stereo requires two cameras and fixed camera time offset");
+    params.use_multi_threading_subs = false; // init must finish on the single estimator worker
+    params.use_multi_threading_pubs = false;
+  }
+#endif
   sys = std::make_shared<VioManager>(params);
 #if ROS_AVAILABLE == 1
   viz = std::make_shared<ROS1Visualizer>(nh, sys);
   viz->setup_subscribers(parser);
 #elif ROS_AVAILABLE == 2
+  if (ordered) sys->disable_loop_export();
   viz = std::make_shared<ROS2Visualizer>(node, sys);
   viz->setup_subscribers(parser);
 #endif
@@ -107,10 +118,14 @@ int main(int argc, char **argv) {
   spinner.start();
   ros::waitForShutdown();
 #elif ROS_AVAILABLE == 2
-  // rclcpp::spin(node);
-  rclcpp::executors::MultiThreadedExecutor executor;
-  executor.add_node(node);
-  executor.spin();
+  if (ordered) {
+    rclcpp::spin(node); // callbacks enqueue; the worker owns the estimator
+  } else {
+    rclcpp::executors::MultiThreadedExecutor executor;
+    executor.add_node(node);
+    executor.spin();
+  }
+  viz->stop_ordered();
 #endif
 
   // Final visualization

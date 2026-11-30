@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -e
+source /opt/ros/humble/setup.bash
+source /home/sunrise/uav-usb-dds/install/setup.bash
+export ROS_DOMAIN_ID=0
+exec /usr/bin/python3 "$(dirname "$0")/record.py" "$@"

@@ -205,6 +205,12 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
   }
   PRINT_INFO("subscribing to IMU: %s\n", sub_imu->get_topic_name());
 
+  _node->get_parameter_or("ordered_stereo", ordered, false);
+  if (ordered) {
+    fixed_offset = _app->get_params().calib_camimu_dt;
+    ordered_worker = std::thread(&ROS2Visualizer::ordered_loop, this);
+  }
+
   // Logic for sync stereo subscriber
   // https://answers.ros.org/question/96346/subscribe-to-two-image_raws-with-one-function/?answer=96491#post-id-96491
   if (_app->get_params().state_options.num_cameras == 2) {
@@ -284,7 +290,7 @@ void ROS2Visualizer::visualize() {
   publish_groundtruth();
 
   // Publish keyframe information
-  publish_loopclosure_information();
+  if (!ordered) publish_loopclosure_information();
 
   // Save total state
   if (save_total_state) {
@@ -478,6 +484,24 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
 }
 
 void ROS2Visualizer::process_inertial(const ov_core::ImuData &message) {
+  if (ordered) {
+    std::lock_guard<std::mutex> lock(camera_queue_mtx);
+    if (ordered_stop) return;
+    if (message.timestamp <= newest_imu) return ordered_fault("non-increasing IMU timestamp");
+    if (newest_imu >= 0) {
+      largest_imu_gap = std::max(largest_imu_gap, message.timestamp - newest_imu);
+      if (cam_count > 0 && message.timestamp - newest_imu > 0.020) return ordered_fault("IMU gap above 20 ms");
+    }
+    newest_imu = message.timestamp;
+    if (imu_queue.size() >= 2048) {
+      if (cam_count != 0) return ordered_fault("IMU buffer full; camera stalled");
+      imu_queue.pop_front(); // bounded pre-roll before camera startup
+    }
+    ++imu_count;
+    imu_queue.push_back(message);
+    ready.notify_one();
+    return;
+  }
   // send it to our VIO system
   _app->feed_measurement_imu(message);
   visualize_odometry(message.timestamp);
@@ -574,11 +598,26 @@ void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedP
 
   // Check if we should drop this image
   double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
-  double time_delta = 1.0 / _app->get_params().track_frequency;
-  if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() && timestamp < camera_last_timestamp.at(cam_id0) + time_delta) {
-    return;
+  if (ordered) {
+    // Average rate budget, not a minimum inter-frame spacing: preserve short bursts.
+    const double right = msg1->header.stamp.sec + msg1->header.stamp.nanosec * 1e-9;
+    if (std::abs(right - timestamp) > 0.001) { ++skew_skips; return; }
+    if (prev_pair_time >= 0) {
+      if (timestamp <= prev_pair_time) {
+        std::lock_guard<std::mutex> lock(camera_queue_mtx);
+        return ordered_fault("non-increasing stereo stamp");
+      }
+      cam_tokens = std::min(3., cam_tokens + (timestamp - prev_pair_time) * _app->get_params().track_frequency);
+    }
+    prev_pair_time = timestamp;
+    if (cam_tokens < 1.) { ++rate_skips; return; }
+    cam_tokens -= 1.;
+  } else {
+    double time_delta = 1.0 / _app->get_params().track_frequency;
+    if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() && timestamp < camera_last_timestamp.at(cam_id0) + time_delta)
+      return;
+    camera_last_timestamp[cam_id0] = timestamp;
   }
-  camera_last_timestamp[cam_id0] = timestamp;
 
   // Get the image
   cv_bridge::CvImageConstPtr cv_ptr0;
@@ -619,8 +658,100 @@ void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedP
 
   // append it to our queue of images
   std::lock_guard<std::mutex> lck(camera_queue_mtx);
+  if (ordered) {
+    if (ordered_stop) return;
+    if (camera_queue.size() >= 24) return ordered_fault("stereo queue full; worker overloaded");
+    newest_cam = timestamp;
+    ++cam_count;
+    camera_queue.emplace_back(std::move(message));
+    max_depth = std::max(max_depth, camera_queue.size());
+    ready.notify_one();
+    return;
+  }
   camera_queue.push_back(message);
   std::sort(camera_queue.begin(), camera_queue.end());
+}
+
+ROS2Visualizer::~ROS2Visualizer() { stop_ordered(); }
+
+void ROS2Visualizer::stop_ordered() {
+  if (!ordered_worker.joinable()) return;
+  {
+    std::lock_guard<std::mutex> lock(camera_queue_mtx);
+    ordered_stop = true;
+  }
+  ready.notify_one();
+  ordered_worker.join();
+  RCLCPP_INFO(_node->get_logger(), "ordered: imu_rx=%zu imu_fed=%zu max_imu_gap_ms=%.3f cam_accepted=%zu frames_done=%zu queue_peak=%zu rate_skips=%zu skew_skips=%zu overload_skips_total=%zu",
+              imu_count, imu_fed, largest_imu_gap * 1000, cam_count, frames_done, max_depth, rate_skips, skew_skips, overload_skips);
+}
+
+void ROS2Visualizer::ordered_fault(const char *reason) {
+  RCLCPP_ERROR(_node->get_logger(), "ordered: %s; stopping estimator output, restart after checking inputs "
+                                   "(stereo_pending=%zu imu_pending=%zu latest_imu_minus_front_cam_ms=%.1f)",
+               reason, camera_queue.size(), imu_queue.size(),
+               camera_queue.empty() ? 0.0 : 1000 * (newest_imu - camera_queue.front().timestamp - fixed_offset));
+  ordered_stop = true;
+  ready.notify_one();
+}
+
+void ROS2Visualizer::ordered_loop() {
+  using Clock = std::chrono::steady_clock;
+  using Milliseconds = std::chrono::duration<double, std::milli>;
+  double fed_until = -1;
+  double previous_camera = -1;
+  double max_est_ms = 0, max_viz_ms = 0, max_backlog_ms = 0;
+  while (true) {
+    ov_core::CameraData cam;
+    std::vector<ov_core::ImuData> batch;
+    {
+      std::unique_lock<std::mutex> lock(camera_queue_mtx);
+      ready.wait(lock, [&] { return ordered_stop || (!camera_queue.empty() && newest_imu >= camera_queue.front().timestamp + fixed_offset); });
+      if (ordered_stop) return;
+      const double backlog = newest_cam - camera_queue.front().timestamp;
+      max_backlog_ms = std::max(max_backlog_ms, 1000 * backlog);
+      // Once initialization has settled, recover from bursts without discarding
+      // inertial increments or creating long gaps between tracking images.
+      if (backlog > 0.15 && _app->initialized() && previous_camera - _app->initialized_time() > 4.0) {
+        // Permit wider spacing only when the short-gap policy cannot keep up.
+        const double max_visual_gap = backlog > 0.23 ? 0.31 : 0.20;
+        while (camera_queue.size() >= 2) {
+          const double next = camera_queue[1].timestamp;
+          if (next - previous_camera > max_visual_gap || next + fixed_offset > newest_imu)
+            break;
+          camera_queue.pop_front();
+          ++overload_skips;
+        }
+      }
+      cam = std::move(camera_queue.front());
+      camera_queue.pop_front();
+      const double end = cam.timestamp + fixed_offset;
+      if (fed_until < 0 && (imu_queue.empty() || imu_queue.front().timestamp > end)) continue;
+      while (fed_until < end && !imu_queue.empty()) {
+        batch.push_back(imu_queue.front());
+        fed_until = batch.back().timestamp;
+        imu_queue.pop_front();
+      }
+    }
+    previous_camera = cam.timestamp;
+    const auto begin = Clock::now();
+    for (const auto &imu : batch) _app->feed_measurement_imu(imu);
+    imu_fed += batch.size();
+    _app->feed_measurement_camera(cam);
+    ++frames_done;
+    if (!rclcpp::ok()) return;
+    const auto after_est = Clock::now();
+    visualize();
+    visualize_odometry(fed_until); // this mode publishes corrected, camera-rate odometry / TF
+    max_est_ms = std::max(max_est_ms, Milliseconds(after_est - begin).count());
+    max_viz_ms = std::max(max_viz_ms, Milliseconds(Clock::now() - after_est).count());
+    if (frames_done % 120 == 0) {
+      RCLCPP_INFO(_node->get_logger(), "ordered: frames=%zu window_max_est_ms=%.1f window_max_viz_ms=%.1f "
+                                      "window_max_cam_backlog_ms=%.1f trail_points=%zu overload_skips_total=%zu",
+                  frames_done, max_est_ms, max_viz_ms, max_backlog_ms, live_path.size(), overload_skips);
+      max_est_ms = max_viz_ms = max_backlog_ms = 0;
+    }
+  }
 }
 
 void ROS2Visualizer::publish_state() {
@@ -664,6 +795,23 @@ void ROS2Visualizer::publish_state() {
   geometry_msgs::msg::PoseStamped posetemp;
   posetemp.header = poseIinM.header;
   posetemp.pose = poseIinM.pose.pose;
+  if (ordered) {
+    // Sample by sensor time. A late-joining RViz still gets a recent trail, while
+    // serializing a Path on the estimator thread has fixed space and rate bounds.
+    if (last_path_sample >= 0 && timestamp_inI - last_path_sample < 0.25)
+      return;
+    last_path_sample = timestamp_inI;
+    if (live_path.size() == 256)
+      live_path.pop_front();
+    live_path.push_back(posetemp);
+    if (pub_pathimu->get_subscription_count() > 0) {
+      nav_msgs::msg::Path trail;
+      trail.header = posetemp.header;
+      trail.poses.assign(live_path.begin(), live_path.end());
+      pub_pathimu->publish(trail);
+    }
+    return;
+  }
   poses_imu.push_back(posetemp);
 
   // Create our path (imu)

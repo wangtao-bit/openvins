@@ -104,6 +104,9 @@ public:
   /// Accessor for current system parameters
   VioManagerOptions get_params() { return params; }
 
+  /// Disable work used only to export loop-closure keyframes (not the MSCKF/SLAM update).
+  void disable_loop_export() { export_loop_tracks = false; }
+
   /// Accessor to get the current state
   std::shared_ptr<State> get_state() { return state; }
 
@@ -137,6 +140,7 @@ public:
   }
 
 protected:
+  bool export_loop_tracks = true;
   /**
    * @brief Given a new set of camera images, this will track them.
    *

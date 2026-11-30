@@ -20,3 +20,7 @@ cp "$dir/../../ov_msckf/package.xml" "$out/share/ov_msckf/"
 rsync -rt "$dir/../../ov_msckf/launch/" "$out/share/ov_msckf/launch/"
 cp "$dir/../../LICENSE" "$out/licenses/OpenVINS"; cp "$X5_SYSROOT/usr/share/doc/libceres2/copyright" "$out/licenses/Ceres"
 install -m644 "$dir/env.bash" "$out/env.bash"
+# Board entry points for the optional ordered stereo bench release.
+install -m755 "$dir/realtime/"{run-live,start-bench,replay-drift-01} "$out/"
+install -m644 "$dir/realtime/"{check-replay.py,player-1x.py,x5-live-path.rviz} "$out/"
+install -m644 "$dir/REALTIME.md" "$out/REALTIME.md"

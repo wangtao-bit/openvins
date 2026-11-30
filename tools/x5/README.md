@@ -26,6 +26,8 @@ X5 交叉编译使用板上 `~/uav-usb-dds/install` 的 `px4_msgs`。已有旧 s
 
 ## 板端检查和启动
 
+已部署的实机上电后，按 [X5 飞控、双目相机和 OpenVINS 启动操作](STARTUP.md) 启动，并在电脑 RViz2 验收轨迹。
+
 ```bash
 # 使用 deploy.sh 最后一行打印的实际命令来加载环境，例如 source /home/sunrise/openvins-releases/x5-XXXXXXXX/env.bash
 ros2 pkg prefix ov_msckf
@@ -35,18 +37,13 @@ ros2 launch ov_msckf subscribe.launch.py --show-args
 
 第一条应指向刚上传的目录；第二条应列出 `run_subscribe_msckf`。
 
-飞控 DDS Agent 已在线时，可以在 X5 用以下命令检查 OpenVINS 的飞控 IMU 输入。
+实机配置 `x5_fc` 使用 `stereo-03` 的双目内参和基线、`joint-02` 的相机–IMU 外参和时间偏移。保持标定时的原始左右目顺序、1280×640、旋转 270° 和同一套时间戳配置。相机内参、外参、时间偏移默认固定；400 Hz 飞控 IMU 的噪声仍使用 EuRoC 临时值，不是实测值。
+
+在板上加载含 `x5_fc` 的发布目录后，确认相机与飞控 DDS Agent 均在运行，再启动：
 
 ```bash
 export ROS_DOMAIN_ID=0
-ros2 launch ov_msckf subscribe.launch.py use_px4_imu:=true
+ros2 launch ov_msckf subscribe.launch.py config:=x5_fc use_px4_imu:=true rviz_enable:=false
 ```
 
-出现 `Received first PX4 IMU sample` 表示估计器已收到首帧。按 `Ctrl+C` 退出。不传 `use_px4_imu` 时，节点使用配置里的标准 ROS IMU 话题。PX4 模式保留消息的采样戳和前、右、下（FRD）机体系。运行双目定位前，将左右图像戳与 IMU 戳统一到同一时基，使用相对该 FRD 坐标系的相机外参。准备好实机配置后运行以下命令。
-
-```bash
-ros2 launch ov_msckf subscribe.launch.py \
-  use_px4_imu:=true config_path:="$HOME/vio_config/x5_fc/estimator_config.yaml" rviz_enable:=false
-```
-
-该实机 YAML 不由编译生成；随包的 EuRoC 参数只能作启动检查，不能替代实机标定。
+`use_px4_imu:=true` 选择原生 PX4 `SensorCombined`（FRD），而非标准 `sensor_msgs/Imu`。预期输入是 `/image_left_raw`、`/image_right_raw`、`/fmu/out/sensor_combined`。`Received first PX4 IMU sample` 只表示收到了 IMU，不代表双目定位已经初始化。按 `Ctrl+C` 退出。不要省略 `config:=x5_fc`，否则启动文件默认加载 EuRoC 示例。

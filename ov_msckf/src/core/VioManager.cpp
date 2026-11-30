@@ -555,7 +555,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   if (message.sensor_ids.at(0) == 0) {
 
     // Re-triangulate features
-    retriangulate_active_tracks(message);
+    if (export_loop_tracks) retriangulate_active_tracks(message);
 
     // Clear the MSCKF features only on the base camera
     // Thus we should be able to visualize the other unique camera stream
