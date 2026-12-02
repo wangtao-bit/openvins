@@ -36,6 +36,7 @@
 namespace ov_core {
 struct ImuData;
 struct CameraData;
+struct PreparedKltFrame;
 class TrackBase;
 class FeatureInitializer;
 } // namespace ov_core
@@ -78,7 +79,10 @@ public:
    * @brief Feed function for camera measurements
    * @param message Contains our timestamp, images, and camera ids
    */
-  void feed_measurement_camera(const ov_core::CameraData &message) { track_image_and_update(message); }
+  void feed_measurement_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame *prepared = nullptr) {
+    track_image_and_update(message, prepared);
+  }
+  void prepare_ordered_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame &out) const;
 
   /**
    * @brief Feed function for a synchronized simulated cameras
@@ -97,6 +101,9 @@ public:
 
   /// If we are initialized or not
   bool initialized() { return is_initialized_vio && timelastupdate != -1; }
+
+  /// A stationary update can precede the first multi-clone visual update.
+  bool stationary_update_accepted() const { return is_initialized_vio && did_zupt_update; }
 
   /// Timestamp that the system was initialized at
   double initialized_time() { return startup_time; }
@@ -149,7 +156,7 @@ protected:
    *
    * @param message Contains our timestamp, images, and camera ids
    */
-  void track_image_and_update(const ov_core::CameraData &message);
+  void track_image_and_update(const ov_core::CameraData &message, ov_core::PreparedKltFrame *prepared);
 
   /**
    * @brief This will do the propagation and feature updates to the state
@@ -191,6 +198,7 @@ protected:
 
   /// Our sparse feature tracker (klt or descriptor)
   std::shared_ptr<ov_core::TrackBase> trackFEATS;
+  double last_ordered_klt_stamp = -1;
 
   /// Our aruoc tracker
   std::shared_ptr<ov_core::TrackBase> trackARUCO;

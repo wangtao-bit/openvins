@@ -95,6 +95,11 @@ public:
    */
   void invalidate_cache() { cache_imu_valid = false; }
 
+  /// Calibrated gyro rate at a completed state (IMU time); requires a real bracket, never extrapolates.
+  bool measured_angular_rate(const std::shared_ptr<State> &state, double imu_time, Eigen::Vector3d &rate, double &variance);
+
+  bool predict_klt_rotation(const std::shared_ptr<State> &state, double camera_stamp, Eigen::Matrix3d &relative);
+
   /**
    * @brief Propagate state up to given timestamp and then clone
    *

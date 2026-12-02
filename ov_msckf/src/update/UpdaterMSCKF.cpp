@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/FramePerformance.h"
 #include "UpdaterMSCKF.h"
 
 #include "UpdaterHelper.h"
@@ -72,21 +73,30 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   }
 
   // 1. Clean all feature measurements and make sure they all have valid clone times
+  auto *profile = ov_core::FramePerformance::current();
+  const auto sample_count = [](const Feature &feat) {
+    size_t count = 0;
+    for (const auto &entry : feat.timestamps) count += entry.second.size();
+    return count;
+  };
   auto it0 = feature_vec.begin();
   while (it0 != feature_vec.end()) {
 
+    const bool short_on_entry = profile && sample_count(**it0) < 2;
     // Clean the feature
     (*it0)->clean_old_measurements(clonetimes);
 
     // Count how many measurements
-    int ct_meas = 0;
-    for (const auto &pair : (*it0)->timestamps) {
-      ct_meas += (*it0)->timestamps[pair.first].size();
-    }
+    const auto ct_meas = sample_count(**it0);
 
     // Remove if we don't have enough
     if (ct_meas < 2) {
       (*it0)->to_delete = true;
+      if (profile) {
+        ++profile->msckf_short;
+        if (short_on_entry) ++profile->msckf_short_input;
+        else ++profile->msckf_short_after_clone_cleanup;
+      }
       it0 = feature_vec.erase(it0);
     } else {
       it0++;
@@ -126,15 +136,20 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       success_tri = initializer_feat->single_triangulation(*it1, clones_cam);
     }
 
-    // Gauss-newton refine the feature
+    // Refinement requires the depth seed written by successful triangulation.
     bool success_refine = true;
-    if (initializer_feat->config().refine_features) {
+    if (success_tri && initializer_feat->config().refine_features) {
       success_refine = initializer_feat->single_gaussnewton(*it1, clones_cam);
     }
 
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
       (*it1)->to_delete = true;
+      if (profile) {
+        ++profile->msckf_geometry_reject;
+        if (!success_tri) ++profile->msckf_triangulation_reject;
+        else ++profile->msckf_refinement_reject;
+      }
       it1 = feature_vec.erase(it1);
       continue;
     }
@@ -200,12 +215,17 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     std::vector<std::shared_ptr<Type>> Hx_order;
 
     // Get the Jacobian for this feature
+    ov_core::FrameTimer jac(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_jacobian_ms);
     UpdaterHelper::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
 
     // Nullspace project
+    jac.stop();
+    ov_core::FrameTimer projection(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_projection_ms);
     UpdaterHelper::nullspace_project_inplace(H_f, H_x, res);
 
     /// Chi2 distance check
+    projection.stop();
+    ov_core::FrameTimer gate(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_gate_ms);
     Eigen::MatrixXd P_marg = StateHelper::get_marginal_covariance(state, Hx_order);
     Eigen::MatrixXd S = H_x * P_marg * H_x.transpose();
     S.diagonal() += _options.sigma_pix_sq * Eigen::VectorXd::Ones(S.rows());
@@ -221,9 +241,11 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       PRINT_WARNING(YELLOW "chi2_check over the residual limit - %d\n" RESET, (int)res.rows());
     }
 
+    gate.stop();
     // Check if we should delete or not
     if (chi2 > _options.chi2_multipler * chi2_check) {
       (*it2)->to_delete = true;
+      if (auto *p = ov_core::FramePerformance::current()) ++p->msckf_gate_reject;
       it2 = feature_vec.erase(it2);
       // PRINT_DEBUG("featid = %d\n", feat.featid);
       // PRINT_DEBUG("chi2 = %f > %f\n", chi2, _options.chi2_multipler*chi2_check);
@@ -233,6 +255,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       continue;
     }
 
+    if (auto *p = ov_core::FramePerformance::current()) ++p->msckf_inliers;
     // We are good!!! Append to our large H vector
     size_t ct_hx = 0;
     for (const auto &var : Hx_order) {
@@ -272,7 +295,9 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   Hx_big.conservativeResize(ct_meas, ct_jacob);
 
   // 5. Perform measurement compression
+  ov_core::FrameTimer compress(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_compress_ms);
   UpdaterHelper::measurement_compress_inplace(Hx_big, res_big);
+  compress.stop();
   if (Hx_big.rows() < 1) {
     return;
   }
@@ -282,7 +307,9 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   Eigen::MatrixXd R_big = _options.sigma_pix_sq * Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
 
   // 6. With all good features update the state
+  ov_core::FrameTimer ekf(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_update_ms);
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+  ekf.stop();
   rT5 = boost::posix_time::microsec_clock::local_time();
 
   // Debug print timing information

@@ -19,6 +19,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
+#include "utils/FramePerformance.h"
 #include "VioManager.h"
 
 #include "feat/Feature.h"
@@ -253,7 +255,12 @@ void VioManager::feed_measurement_simulation(double timestamp, const std::vector
   do_feature_propagate_update(message);
 }
 
-void VioManager::track_image_and_update(const ov_core::CameraData &message_const) {
+void VioManager::prepare_ordered_camera(const ov_core::CameraData &message, PreparedKltFrame &out) const {
+  // Only used by the ordered real-camera KLT pipeline (no simulated tracker replacement).
+  std::static_pointer_cast<TrackKLT>(trackFEATS)->prepare(message, out, true);
+}
+
+void VioManager::track_image_and_update(const ov_core::CameraData &message_const, PreparedKltFrame *prepared) {
 
   // Start timing
   rT1 = boost::posix_time::microsec_clock::local_time();
@@ -277,8 +284,33 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
     message.masks.at(i) = mask_temp;
   }
 
+  // Rotation-only initialization omits translational flow. Use the wider,
+  // unseeded search after a long exposure interval, regardless of arrival jitter.
+  constexpr double rotation_seed_horizon_s = 0.05;
+  if (prepared && is_initialized_vio && state->_timestamp == last_ordered_klt_stamp &&
+      message.timestamp - last_ordered_klt_stamp <= rotation_seed_horizon_s) {
+    Eigen::Matrix3d relative;
+    if (propagator->predict_klt_rotation(state, message.timestamp, relative)) {
+      for (int id : message.sensor_ids) {
+        const Eigen::Matrix3d R = state->_calib_IMUtoCAM.at(id)->Rot();
+        prepared->rotations.emplace_back(R * relative * R.transpose());
+      }
+    }
+  }
+  if (prepared && FramePerformance::current() && message.sensor_ids.size() == 2) {
+    const auto &left = state->_calib_IMUtoCAM.at(message.sensor_ids[0]);
+    const auto &right = state->_calib_IMUtoCAM.at(message.sensor_ids[1]);
+    const Eigen::Matrix3d R = right->Rot() * left->Rot().transpose();
+    const Eigen::Vector3d baseline = right->pos() - R * left->pos();
+    prepared->essential = skew_x(baseline) * R;
+    prepared->have_stereo_geometry = baseline.norm() > 1e-9;
+  }
+  if (prepared) last_ordered_klt_stamp = message.timestamp;
   // Perform our feature tracking!
-  trackFEATS->feed_new_camera(message);
+  if (auto klt = std::dynamic_pointer_cast<TrackKLT>(trackFEATS))
+    klt->feed_new_camera(message, is_initialized_vio, prepared);
+  else
+    trackFEATS->feed_new_camera(message);
 
   // If the aruco tracker is available, the also pass to it
   // NOTE: binocular tracking for aruco doesn't make sense as we by default have the ids
@@ -328,7 +360,8 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
 
   // Return if the camera measurement is out of order
   if (state->_timestamp > message.timestamp) {
-    PRINT_WARNING(YELLOW "image received out of order, unable to do anything (prop dt = %3f)\n" RESET,
+    PRINT_WARNING(OV_CONSOLE_TEXT(YELLOW "image received out of order, unable to do anything (prop dt = %3f)\n" RESET,
+            YELLOW "图像时间倒退，无法处理（传播时间差 %3f 秒）。\n" RESET),
                   (message.timestamp - state->_timestamp));
     return;
   }
@@ -338,9 +371,12 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // NOTE: if the state is already at the given time (can happen in sim)
   // NOTE: then no need to prop since we already are at the desired timestep
   if (state->_timestamp != message.timestamp) {
+    ov_core::FrameTimer prop(ov_core::FramePerformance::current(), &ov_core::FramePerformance::imu_propagation_ms, "imu_propagation");
     propagator->propagate_and_clone(state, message.timestamp);
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
+  ov_core::FrameTimer select(ov_core::FramePerformance::current(), &ov_core::FramePerformance::feature_select_ms, "feature_select");
+
 
   // If we have not reached max clones, we should just return...
   // This isn't super ideal, but it keeps the logic after this easier...
@@ -353,8 +389,10 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
 
   // Return if we where unable to propagate
   if (state->_timestamp != message.timestamp) {
-    PRINT_WARNING(RED "[PROP]: Propagator unable to propagate the state forward in time!\n" RESET);
-    PRINT_WARNING(RED "[PROP]: It has been %.3f since last time we propagated\n" RESET, message.timestamp - state->_timestamp);
+    PRINT_WARNING(OV_CONSOLE_TEXT(RED "[PROP]: Propagator unable to propagate the state forward in time!\n" RESET,
+            RED "【状态传播】无法将状态向前传播。\n" RESET));
+    PRINT_WARNING(OV_CONSOLE_TEXT(RED "[PROP]: It has been %.3f since last time we propagated\n" RESET,
+            RED "【状态传播】距上次传播已过 %.3f 秒。\n" RESET), message.timestamp - state->_timestamp);
     return;
   }
   has_moved_since_zupt = true;
@@ -522,7 +560,11 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // NOTE: this should only really be used if you want to track a lot of features, or have limited computational resources
   if ((int)featsup_MSCKF.size() > state->_options.max_msckf_in_update)
     featsup_MSCKF.erase(featsup_MSCKF.begin(), featsup_MSCKF.end() - state->_options.max_msckf_in_update);
+  select.stop();
+  if (auto *p = ov_core::FramePerformance::current()) p->msckf_candidates = featsup_MSCKF.size();
+  ov_core::FrameTimer msckf(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_total_ms, "msckf_total");
   updaterMSCKF->update(state, featsup_MSCKF);
+  msckf.stop();
   propagator->invalidate_cache();
   rT4 = boost::posix_time::microsec_clock::local_time();
 
@@ -538,13 +580,17 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     feats_slam_UPDATE.erase(feats_slam_UPDATE.begin(),
                             feats_slam_UPDATE.begin() + std::min(state->_options.max_slam_in_update, (int)feats_slam_UPDATE.size()));
     // Do the update
+    ov_core::FrameTimer slam(ov_core::FramePerformance::current(), &ov_core::FramePerformance::slam_update_ms, "slam_update");
     updaterSLAM->update(state, featsup_TEMP);
     feats_slam_UPDATE_TEMP.insert(feats_slam_UPDATE_TEMP.end(), featsup_TEMP.begin(), featsup_TEMP.end());
     propagator->invalidate_cache();
   }
   feats_slam_UPDATE = feats_slam_UPDATE_TEMP;
   rT5 = boost::posix_time::microsec_clock::local_time();
+  ov_core::FrameTimer delay(ov_core::FramePerformance::current(), &ov_core::FramePerformance::delayed_init_ms, "delayed_init");
   updaterSLAM->delayed_init(state, feats_slam_DELAYED);
+  delay.stop();
+  ov_core::FrameTimer marg(ov_core::FramePerformance::current(), &ov_core::FramePerformance::marginalization_ms, "marginalization");
   rT6 = boost::posix_time::microsec_clock::local_time();
 
   //===================================================================================
@@ -594,6 +640,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
 
   // Finally marginalize the oldest clone if needed
   StateHelper::marginalize_old_clone(state);
+  marg.stop();
   rT7 = boost::posix_time::microsec_clock::local_time();
 
   //===================================================================================
@@ -651,10 +698,12 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   timelastupdate = message.timestamp;
 
   // Debug, print our current state
-  PRINT_INFO("q_GtoI = %.3f,%.3f,%.3f,%.3f | p_IinG = %.3f,%.3f,%.3f | dist = %.2f (meters)\n", state->_imu->quat()(0),
+  PRINT_INFO(OV_CONSOLE_TEXT("q_GtoI = %.3f,%.3f,%.3f,%.3f | p_IinG = %.3f,%.3f,%.3f | dist = %.2f (meters)\n",
+            "【位姿】姿态四元数（世界系到惯性系，x,y,z,w）= %.3f,%.3f,%.3f,%.3f | 位置（世界系，米）= %.3f,%.3f,%.3f | 累计估计路程=%.2f 米\n"), state->_imu->quat()(0),
              state->_imu->quat()(1), state->_imu->quat()(2), state->_imu->quat()(3), state->_imu->pos()(0), state->_imu->pos()(1),
              state->_imu->pos()(2), distance);
-  PRINT_INFO("bg = %.4f,%.4f,%.4f | ba = %.4f,%.4f,%.4f\n", state->_imu->bias_g()(0), state->_imu->bias_g()(1), state->_imu->bias_g()(2),
+  PRINT_INFO(OV_CONSOLE_TEXT("bg = %.4f,%.4f,%.4f | ba = %.4f,%.4f,%.4f\n",
+            "【惯性传感器零偏】陀螺仪（弧度/秒）= %.4f,%.4f,%.4f | 加速度计（米/秒²）= %.4f,%.4f,%.4f\n"), state->_imu->bias_g()(0), state->_imu->bias_g()(1), state->_imu->bias_g()(2),
              state->_imu->bias_a()(0), state->_imu->bias_a()(1), state->_imu->bias_a()(2));
 
   // Debug for camera imu offset

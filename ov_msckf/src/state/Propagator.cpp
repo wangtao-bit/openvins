@@ -20,6 +20,7 @@
  */
 
 #include "Propagator.h"
+#include "utils/FramePerformance.h"
 
 #include "state/State.h"
 #include "state/StateHelper.h"
@@ -29,6 +30,58 @@
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
+
+bool Propagator::measured_angular_rate(const std::shared_ptr<State> &state, double imu_time, Eigen::Vector3d &rate, double &variance) {
+  ImuData sample;
+  double dt;
+  {
+    std::lock_guard<std::mutex> lock(imu_data_mtx);
+    auto hi = std::lower_bound(imu_data.begin(), imu_data.end(), imu_time,
+                               [](const ImuData &v, double t) { return v.timestamp < t; });
+    if (hi == imu_data.begin() || hi == imu_data.end()) return false;
+    const auto &lo = *std::prev(hi);
+    dt = hi->timestamp - lo.timestamp;
+    if (!(dt > 0.0)) return false;
+    sample = interpolate_data(lo, *hi, imu_time);
+  }
+  const auto &imu = state->_imu;
+  Eigen::Vector3d acc = state->_calib_imu_ACCtoIMU->Rot() * State::Dm(state->_options.imu_model, state->_calib_imu_da->value()) *
+                        (sample.am - imu->bias_a());
+  rate = state->_calib_imu_GYROtoIMU->Rot() * State::Dm(state->_options.imu_model, state->_calib_imu_dw->value()) *
+         (sample.wm - imu->bias_g() - State::Tg(state->_calib_imu_tg->value()) * acc);
+  variance = _noises.sigma_w_2 / dt; // Same sampled gyro noise model as fast_state_propagate().
+  return rate.allFinite() && std::isfinite(variance);
+}
+
+// Rotation of an old IMU-frame bearing into the new frame, for initializing
+// LK only. No changes to the EKF, propagation cache, or IMU history.
+bool Propagator::predict_klt_rotation(const std::shared_ptr<State> &state, double stamp, Eigen::Matrix3d &relative) {
+  if (stamp <= state->_timestamp) return false;
+  const double offset = state->_calib_dt_CAMtoIMU->value()(0);
+  const double t0 = state->_timestamp + (have_last_prop_time_offset ? last_prop_time_offset : offset);
+  const double t1 = stamp + offset;
+  if (t1 <= t0) return false;
+  std::vector<ImuData> data;
+  {
+    std::lock_guard<std::mutex> lock(imu_data_mtx);
+    if (imu_data.empty() || imu_data.front().timestamp > t0 || imu_data.back().timestamp < t1) return false;
+    data = select_imu_readings(imu_data, t0, t1, false);
+  }
+  if (data.size() < 2 || data.front().timestamp != t0 || data.back().timestamp != t1) return false;
+  const Eigen::Matrix3d g = state->_calib_imu_GYROtoIMU->Rot() * State::Dm(state->_options.imu_model, state->_calib_imu_dw->value());
+  const Eigen::Matrix3d a = state->_calib_imu_ACCtoIMU->Rot() * State::Dm(state->_options.imu_model, state->_calib_imu_da->value());
+  const Eigen::Matrix3d tg = State::Tg(state->_calib_imu_tg->value());
+  const Eigen::Vector3d bg = state->_imu->bias_g(), ba = state->_imu->bias_a();
+  relative.setIdentity();
+  for (size_t i = 1; i < data.size(); ++i) {
+    const auto &lo = data[i-1], &hi = data[i];
+    const double dt = hi.timestamp - lo.timestamp;
+    if (!(dt > 0 && dt <= .020)) return false;
+    const Eigen::Vector3d w = g * ((lo.wm + hi.wm) * .5 - bg - tg * a * ((lo.am + hi.am) * .5 - ba));
+    relative = exp_so3(-w * dt) * relative;
+  }
+  return relative.allFinite();
+}
 
 void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timestamp) {
 
@@ -80,6 +133,7 @@ void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timest
   // Loop through all IMU messages, and use them to move the state forward in time
   // This uses the zero'th order quat, and then constant acceleration discrete
   if (prop_data.size() > 1) {
+    if (auto *p = ov_core::FramePerformance::current()) p->imu_propagation_samples += prop_data.size();
     for (size_t i = 0; i < prop_data.size() - 1; i++) {
 
       // Get the next state Jacobian and noise Jacobian for this IMU reading
