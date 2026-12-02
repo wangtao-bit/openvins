@@ -22,5 +22,5 @@ cp "$dir/../../LICENSE" "$out/licenses/OpenVINS"; cp "$X5_SYSROOT/usr/share/doc/
 install -m644 "$dir/env.bash" "$out/env.bash"
 # Board entry points for the optional ordered stereo bench release.
 install -m755 "$dir/realtime/"{run-live,start-bench,replay-drift-01} "$out/"
-install -m644 "$dir/realtime/"{check-replay.py,player-1x.py,x5-live-path.rviz} "$out/"
+install -m644 "$dir/realtime/"{console_stats.py,pose_frames.py,check-replay.py,player-1x.py,x5-live-path.rviz,x5-dds.xml} "$out/"
 install -m644 "$dir/FOREGROUND.md" "$out/FOREGROUND.md"
