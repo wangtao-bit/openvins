@@ -31,6 +31,7 @@
 #include <opencv2/imgproc/imgproc.hpp>
 #include <opencv2/opencv.hpp>
 
+#include "Grider_FAST.h"
 #include "utils/opencv_lambda_body.h"
 
 namespace ov_core {

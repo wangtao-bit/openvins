@@ -19,11 +19,19 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
+#include "utils/FramePerformance.h"
 #include "TrackKLT.h"
+#include <unordered_set>
+#include <condition_variable>
+#include <future>
+#include <thread>
+#include <typeinfo>
 
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
 #include "cam/CamBase.h"
+#include "cam/CamRadtan.h"
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
 #include "utils/opencv_lambda_body.h"
@@ -31,7 +39,113 @@
 
 using namespace ov_core;
 
-void TrackKLT::feed_new_camera(const CameraData &message) {
+namespace {
+// CamRadtan's scalar undistort_f calls OpenCV once per point. Use the
+// identical CV_32FC2 model in one call per eye; preserve other models' own
+// dispatch (including fisheye) and the order of the RANSAC population.
+void normalize_lk_points(CamBase &camera, std::vector<cv::Point2f> &points) {
+  if (points.empty()) return;
+  if (typeid(camera) == typeid(CamRadtan)) {
+    cv::undistortPoints(points, points, camera.get_K(), camera.get_D());
+  } else {
+    for (auto &point : points) point = camera.undistort_cv(point);
+  }
+}
+
+// One reusable partner for the ordered estimator. No frame queue here: each
+// invocation joins both temporal LK jobs before feature IDs or state are updated.
+class StereoPartner {
+public:
+  StereoPartner() : worker([this] {
+    std::unique_lock<std::mutex> lock(mutex);
+    while (true) {
+      wake.wait(lock, [&] { return stop || pending.valid(); });
+      if (stop) return;
+      auto next = std::move(pending);
+      lock.unlock(); next(); lock.lock();
+    }
+  }) {}
+  ~StereoPartner() {
+    { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+    wake.notify_one(); worker.join();
+  }
+  // The owner has consumed the preceding result before submitting another job.
+  std::future<void> submit(std::packaged_task<void()> right) {
+    auto done = right.get_future();
+    { std::lock_guard<std::mutex> lock(mutex); pending = std::move(right); }
+    wake.notify_one();
+    return done;
+  }
+  template <typename Fn> void both(Fn &&run) {
+    auto done = submit(std::packaged_task<void()>([&] { run(cv::Range(1, 2)); }));
+    try { run(cv::Range(0, 1)); } catch (...) { done.wait(); throw; }
+    done.get();
+  }
+private:
+  std::mutex mutex;
+  std::condition_variable wake;
+  bool stop = false;
+  std::packaged_task<void()> pending;
+  std::thread worker;
+};
+
+// Everything the detector reads. Ahead jobs use no camera calibration or estimator state.
+struct StereoDetector {
+  int num_features, grid_x, grid_y, threshold, min_px_dist, pyr_levels;
+  cv::Size win_size;
+  void run(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, const cv::Mat &mask0, const cv::Mat &mask1,
+           std::vector<cv::KeyPoint> &pts0, std::vector<cv::KeyPoint> &pts1, std::vector<size_t> &ids0, std::vector<size_t> &ids1,
+           std::atomic<size_t> &id_counter, FramePerformance *timing) const;
+};
+
+struct ReplenishResult {
+  double stamp;
+  size_t left, right, first_id, last_id;
+  int quota;
+  bool profiled;
+  std::vector<size_t> source_left, source_right, left_ids, right_ids;
+  std::vector<cv::KeyPoint> left_pts, right_pts;
+  FramePerformance timing;
+};
+}
+
+struct TrackKLT::ReplenishLane {
+  std::shared_ptr<ReplenishResult> result;
+  std::future<void> done;
+  StereoPartner worker;  // joins before other members are destroyed; tasks own their data
+};
+
+void TrackKLT::prepare(const CameraData &message, PreparedKltFrame &out, bool parallel_stereo) const {
+  const size_t count = message.images.size();
+  out.gray.resize(count);
+  out.pyramids.resize(count);
+  // Each eye owns its output. Only the caller records wall time and publishes the completed pair.
+  StereoPartner *partner = nullptr;
+  if (parallel_stereo && count == 2) {
+    static thread_local StereoPartner prep_partner;
+    partner = &prep_partner;
+  }
+  auto for_each_eye = [&](auto process) {
+    if (partner) {
+      partner->both([&](const cv::Range &range) { process(static_cast<size_t>(range.start)); });
+    } else {
+      for (size_t i = 0; i < count; ++i) process(i);
+    }
+  };
+  FrameTimer prep(FramePerformance::current(), &FramePerformance::preprocess_ms, "preprocess");
+  for_each_eye([&](size_t i) {
+    auto &img = out.gray[i];
+    if (histogram_method == HistogramMethod::HISTOGRAM) cv::equalizeHist(message.images[i], img);
+    else if (histogram_method == HistogramMethod::CLAHE) cv::createCLAHE(10.0, cv::Size(8, 8))->apply(message.images[i], img);
+    else img = message.images[i];
+  });
+  prep.stop();
+  FrameTimer pyramid(FramePerformance::current(), &FramePerformance::pyramid_ms, "pyramid");
+  for_each_eye([&](size_t i) { cv::buildOpticalFlowPyramid(out.gray[i], out.pyramids[i], win_size, pyr_levels); });
+  pyramid.stop();
+}
+
+void TrackKLT::feed_new_camera(const CameraData &message, bool filter_failed_lk, PreparedKltFrame *prepared) {
 
   // Error check that we have all the data
   if (message.sensor_ids.empty() || message.sensor_ids.size() != message.images.size() || message.images.size() != message.masks.size()) {
@@ -42,49 +156,32 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
     std::exit(EXIT_FAILURE);
   }
 
-  // Preprocessing steps that we do not parallelize
-  // NOTE: DO NOT PARALLELIZE THESE!
-  // NOTE: These seem to be much slower if you parallelize them...
   rT1 = boost::posix_time::microsec_clock::local_time();
-  size_t num_images = message.images.size();
-  for (size_t msg_id = 0; msg_id < num_images; msg_id++) {
-
-    // Lock this data feed for this camera
-    size_t cam_id = message.sensor_ids.at(msg_id);
-    std::lock_guard<std::mutex> lck(mtx_feeds.at(cam_id));
-
-    // Histogram equalize
-    cv::Mat img;
-    if (histogram_method == HistogramMethod::HISTOGRAM) {
-      cv::equalizeHist(message.images.at(msg_id), img);
-    } else if (histogram_method == HistogramMethod::CLAHE) {
-      double eq_clip_limit = 10.0;
-      cv::Size eq_win_size = cv::Size(8, 8);
-      cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(eq_clip_limit, eq_win_size);
-      clahe->apply(message.images.at(msg_id), img);
-    } else {
-      img = message.images.at(msg_id);
-    }
-
-    // Extract image pyramid
-    std::vector<cv::Mat> imgpyr;
-    cv::buildOpticalFlowPyramid(img, imgpyr, win_size, pyr_levels);
-
-    // Save!
-    img_curr[cam_id] = img;
-    img_pyramid_curr[cam_id] = imgpyr;
+  const size_t num_images = message.images.size();
+  const bool ordered_pipeline = prepared != nullptr;
+  PreparedKltFrame local;
+  if (!prepared) {
+    prepare(message, local);
+    prepared = &local;
+  }
+  for (size_t i = 0; i < num_images; ++i) {
+    size_t id = message.sensor_ids.at(i);
+    std::lock_guard<std::mutex> lock(mtx_feeds.at(id));
+    img_curr[id] = std::move(prepared->gray.at(i));
+    img_pyramid_curr[id] = std::move(prepared->pyramids.at(i));
   }
 
   // Either call our stereo or monocular version
   // If we are doing binocular tracking, then we should parallize our tracking
   if (num_images == 1) {
-    feed_monocular(message, 0);
+    feed_monocular(message, 0, filter_failed_lk);
   } else if (num_images == 2 && use_stereo) {
-    feed_stereo(message, 0, 1);
+    feed_stereo(message, 0, 1, filter_failed_lk, prepared->rotations, ordered_pipeline,
+                prepared->have_stereo_geometry ? &prepared->essential : nullptr);
   } else if (!use_stereo) {
     parallel_for_(cv::Range(0, (int)num_images), LambdaBody([&](const cv::Range &range) {
                     for (int i = range.start; i < range.end; i++) {
-                      feed_monocular(message, i);
+                      feed_monocular(message, i, filter_failed_lk);
                     }
                   }));
   } else {
@@ -93,7 +190,7 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
   }
 }
 
-void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
+void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id, bool filter_failed_lk) {
 
   // Lock this data feed for this camera
   size_t cam_id = message.sensor_ids.at(msg_id);
@@ -135,7 +232,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   std::vector<cv::KeyPoint> pts_left_new = pts_left_old;
 
   // Lets track temporally
-  perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll);
+  perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll, filter_failed_lk);
   assert(pts_left_new.size() == ids_left_old.size());
   rT4 = boost::posix_time::microsec_clock::local_time();
 
@@ -147,7 +244,8 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     img_mask_last[cam_id] = mask;
     pts_last[cam_id].clear();
     ids_last[cam_id].clear();
-    PRINT_ERROR(RED "[KLT-EXTRACTOR]: Failed to get enough points to do RANSAC, resetting.....\n" RESET);
+    PRINT_ERROR(OV_CONSOLE_TEXT(RED "[KLT-EXTRACTOR]: Failed to get enough points to do RANSAC, resetting.....\n" RESET,
+            RED "【特征跟踪】几何检验所需的特征点不足，正在重置跟踪。\n" RESET));
     return;
   }
 
@@ -199,7 +297,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   PRINT_ALL("[TIME-KLT]: %.4f seconds for total\n", (rT5 - rT1).total_microseconds() * 1e-6);
 }
 
-void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t msg_id_right) {
+void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t msg_id_right, bool filter_failed_lk, const std::vector<Eigen::Matrix3d> &rotations, bool ordered_pipeline, const Eigen::Matrix3d *essential) {
 
   // Lock this data feed for this camera
   size_t cam_id_left = message.sensor_ids.at(msg_id_left);
@@ -216,14 +314,50 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   cv::Mat mask_right = message.masks.at(msg_id_right);
   rT2 = boost::posix_time::microsec_clock::local_time();
 
+  const bool ahead = ordered_pipeline && filter_failed_lk && camera_calib.size() == 2;
+  // The ordered estimator owns one thread. Count only regular top-offs; cold
+  // starts detect on the current image and have no previous result to consume.
+  struct ReplenishWindow {
+    unsigned frames = 0, reused = 0, joined = 0;
+    double sum_ms = 0, max_ms = 0;
+  };
+  static thread_local ReplenishWindow window;
+  if (ordered_pipeline && last_ordered_stereo_time < 0) {
+    window = {};
+    PRINT_INFO(OV_CONSOLE_TEXT("replenish: ahead_policy=%s cold_start=sync window=30 regular_topoffs\n",
+            "【特征补点】后台补点：%s；冷启动同步找点，每 30 次常规补点报告一次。\n"), ahead ? OV_CONSOLE_TEXT("on", "开启") : OV_CONSOLE_TEXT("off", "关闭"));
+  }
+  const double previous_time = last_ordered_stereo_time;
+  if (ordered_pipeline) last_ordered_stereo_time = message.timestamp;
+  // The normal replenishment pass uses the previous pyramid; cold start uses the current one.
+  auto *profile = FramePerformance::current();
+  std::unordered_set<size_t> previous;
+  if (profile) {
+    for (const auto id : {cam_id_left, cam_id_right}) previous.insert(ids_last[id].begin(), ids_last[id].end());
+    profile->previous_features = previous.size();
+    profile->lost_features = previous.size(); // also correct for the tracking reset path
+  }
+  auto count_survivors = [&](const std::vector<size_t> &left, const std::vector<size_t> &right) {
+    if (!profile) return;
+    std::unordered_set<size_t> active(left.begin(), left.end());
+    active.insert(right.begin(), right.end());
+    profile->active_features = active.size();
+    for (auto id : active) {
+      if (previous.count(id)) ++profile->tracked_features;
+      else ++profile->newly_added_features;
+    }
+    profile->lost_features = previous.size() - profile->tracked_features;
+  };
+
   // If we didn't have any successful tracks last time, just extract this time
   // This also handles, the tracking initalization on the first call to this extractor
   if (pts_last[cam_id_left].empty() && pts_last[cam_id_right].empty()) {
     // Track into the new image
     std::vector<cv::KeyPoint> good_left, good_right;
     std::vector<size_t> good_ids_left, good_ids_right;
-    perform_detection_stereo(imgpyr_left, imgpyr_right, mask_left, mask_right, cam_id_left, cam_id_right, good_left, good_right,
+    perform_detection_stereo(imgpyr_left, imgpyr_right, mask_left, mask_right, good_left, good_right,
                              good_ids_left, good_ids_right);
+    count_survivors(good_ids_left, good_ids_right);
     // Save the current image and pyramid
     std::lock_guard<std::mutex> lckv(mtx_last_vars);
     img_last[cam_id_left] = img_left;
@@ -246,9 +380,49 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   auto pts_right_old = pts_last[cam_id_right];
   auto ids_left_old = ids_last[cam_id_left];
   auto ids_right_old = ids_last[cam_id_right];
-  perform_detection_stereo(img_pyramid_last[cam_id_left], img_pyramid_last[cam_id_right], img_mask_last[cam_id_left],
-                           img_mask_last[cam_id_right], cam_id_left, cam_id_right, pts_left_old, pts_right_old, ids_left_old,
-                           ids_right_old);
+  // Replenishment uses only the *previous* exposure and the tracks that survived
+  // it. Its result is consumed in exactly the same place as the synchronous call.
+  bool reused = false;
+  if (ordered_pipeline && replenish_lane && replenish_lane->done.valid()) {
+    const auto work = std::move(replenish_lane->result);
+    const auto start = FramePerformance::Clock::now();
+    replenish_lane->done.get();
+    const double join_ms = FramePerformance::ms(start, FramePerformance::Clock::now());
+    ++window.joined;
+    window.sum_ms += join_ms;
+    window.max_ms = std::max(window.max_ms, join_ms);
+    auto expected = work->first_id;
+    if (ahead && work->stamp == previous_time && work->left == cam_id_left && work->right == cam_id_right &&
+        work->quota == num_features && work->profiled == (profile != nullptr) &&
+        work->source_left == ids_left_old && work->source_right == ids_right_old &&
+        currid.compare_exchange_strong(expected, work->last_id)) {
+      pts_left_old.swap(work->left_pts); pts_right_old.swap(work->right_pts);
+      ids_left_old.swap(work->left_ids); ids_right_old.swap(work->right_ids);
+      if (profile) {
+        profile->spans.push_back({"replenish_join", start, FramePerformance::Clock::now()});
+        const auto &t = work->timing;
+        profile->detected_features += t.detected_features;
+        profile->replenish_ms += t.replenish_ms; // lane wall time; overlaps previous frame
+        profile->stereo_match_ms += t.stereo_match_ms;
+        profile->spans.insert(profile->spans.end(), t.spans.begin(), t.spans.end());
+      }
+      reused = true;
+    }
+  }
+  if (ordered_pipeline) {
+    window.reused += reused;
+    if (++window.frames == 30) {
+      PRINT_INFO(OV_CONSOLE_TEXT("replenish: stamp=%.6f topoffs=%u reused=%u sync=%u joined=%u avg_join_ms=%.2f max_join_ms=%.2f\n",
+            "【特征补点】图像时间=%.6f 秒，补点=%u 次，复用后台结果=%u 次，同步补点=%u 次，取后台结果=%u 次，取结果平均耗时=%.2f 毫秒，最长=%.2f 毫秒\n"),
+                 message.timestamp, window.frames, window.reused, window.frames - window.reused, window.joined,
+                 window.joined ? window.sum_ms / window.joined : 0., window.max_ms);
+      window = {};
+    }
+  }
+  if (!reused)
+    perform_detection_stereo(img_pyramid_last[cam_id_left], img_pyramid_last[cam_id_right], img_mask_last[cam_id_left],
+                             img_mask_last[cam_id_right], pts_left_old, pts_right_old, ids_left_old,
+                             ids_right_old);
   rT3 = boost::posix_time::microsec_clock::local_time();
 
   // Our return success masks, and predicted new features
@@ -256,16 +430,62 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   std::vector<cv::KeyPoint> pts_left_new = pts_left_old;
   std::vector<cv::KeyPoint> pts_right_new = pts_right_old;
 
+  // Rotation is a search seed, not an observation. LK and geometry still decide
+  // acceptance. Keep the original seed if the ray leaves the image or camera plane.
+  if (rotations.size() == message.sensor_ids.size() && rotations[0].trace() < 1. + 2. * std::cos(.0174532925199433)) {
+    auto seed = [&](size_t eye, std::vector<cv::KeyPoint> &points) {
+      auto &model = camera_calib.at(message.sensor_ids.at(eye));
+      for (auto &kp : points) {
+        auto uv = model->undistort_cv(kp.pt);
+        Eigen::Vector3d ray = rotations[eye] * Eigen::Vector3d(uv.x, uv.y, 1);
+        if (!(ray.z() > 0)) continue;
+        auto xy = model->distort_cv(cv::Point2f(ray.x()/ray.z(), ray.y()/ray.z()));
+        if (xy.x >= 0 && xy.x < message.images[eye].cols && xy.y >= 0 && xy.y < message.images[eye].rows) kp.pt = xy;
+      }
+    };
+    seed(msg_id_left, pts_left_new);
+    seed(msg_id_right, pts_right_new);
+  }
+
   // Lets track temporally
-  parallel_for_(cv::Range(0, 2), LambdaBody([&](const cv::Range &range) {
+  ov_core::FrameTimer klt(ov_core::FramePerformance::current(), &ov_core::FramePerformance::klt_wall_ms, "klt_wall");
+  bool persistently_weak = false;
+  if (ordered_pipeline) {
+    const size_t survivors = pts_last.at(cam_id_left).size() + pts_last.at(cam_id_right).size();
+    weak_stereo_frames = filter_failed_lk && survivors < static_cast<size_t>(num_features)
+                             ? std::min(2u, weak_stereo_frames + 1) : 0;
+    persistently_weak = weak_stereo_frames == 2;
+  }
+  auto temporal = [&](const cv::Range &range) {
                   for (int i = range.start; i < range.end; i++) {
                     bool is_left = (i == 0);
+                    ov_core::FrameTimer side(profile, is_left ? &ov_core::FramePerformance::left_klt_ms : &ov_core::FramePerformance::right_klt_ms);
+                    if (profile) {
+                      (is_left ? profile->left_tid : profile->right_tid) = FramePerformance::tid();
+                      (is_left ? profile->left_cpu : profile->right_cpu) = FramePerformance::cpu();
+                    }
                     perform_matching(img_pyramid_last[is_left ? cam_id_left : cam_id_right], is_left ? imgpyr_left : imgpyr_right,
                                      is_left ? pts_left_old : pts_right_old, is_left ? pts_left_new : pts_right_new,
                                      is_left ? cam_id_left : cam_id_right, is_left ? cam_id_left : cam_id_right,
-                                     is_left ? mask_ll : mask_rr);
+                                     is_left ? mask_ll : mask_rr, filter_failed_lk,
+                                     rotations.empty() ? nullptr : &rotations[is_left ? msg_id_left : msg_id_right],
+                                     profile ? (is_left ? &profile->left_rotation_verified : &profile->right_rotation_verified) : nullptr,
+                                     profile ? (is_left ? &profile->left_flow_ms : &profile->right_flow_ms) : nullptr,
+                                     profile ? (is_left ? &profile->left_geometry_ms : &profile->right_geometry_ms) : nullptr, persistently_weak);
                   }
-                }));
+  };
+  if (ordered_pipeline) {
+    static thread_local StereoPartner partner;
+    partner.both(temporal);
+  } else {
+    parallel_for_(cv::Range(0, 2), LambdaBody(temporal));
+  }
+  klt.stop();
+  if (profile) {
+    profile->stereo_klt_wall_ms = profile->klt_wall_ms;
+    profile->klt_threads = profile->left_tid == profile->right_tid ? 1 : 2;
+  }
+  ov_core::FrameTimer merge(ov_core::FramePerformance::current(), &ov_core::FramePerformance::track_merge_ms, "track_merge");
   rT4 = boost::posix_time::microsec_clock::local_time();
 
   //===================================================================================
@@ -294,7 +514,8 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     pts_last[cam_id_right].clear();
     ids_last[cam_id_left].clear();
     ids_last[cam_id_right].clear();
-    PRINT_ERROR(RED "[KLT-EXTRACTOR]: Failed to get enough points to do RANSAC, resetting.....\n" RESET);
+    PRINT_ERROR(OV_CONSOLE_TEXT(RED "[KLT-EXTRACTOR]: Failed to get enough points to do RANSAC, resetting.....\n" RESET,
+            RED "【特征跟踪】几何检验所需的特征点不足，正在重置跟踪。\n" RESET));
     return;
   }
 
@@ -353,14 +574,36 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     }
   }
 
-  // Update our feature database, with theses new observations
+  const bool audit = profile && essential;
+  std::unordered_map<size_t, cv::Point2f> left_rays;
+  if (audit) left_rays.reserve(good_left.size());
   for (size_t i = 0; i < good_left.size(); i++) {
     cv::Point2f npt_l = camera_calib.at(cam_id_left)->undistort_cv(good_left.at(i).pt);
+    if (audit) left_rays.emplace(good_ids_left[i], npt_l);
     database->update_feature(good_ids_left.at(i), message.timestamp, cam_id_left, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x,
                              npt_l.y);
   }
   for (size_t i = 0; i < good_right.size(); i++) {
     cv::Point2f npt_r = camera_calib.at(cam_id_right)->undistort_cv(good_right.at(i).pt);
+    if (audit) {
+      const auto it = left_rays.find(good_ids_right[i]);
+      if (it != left_rays.end()) {
+        if (profile) ++profile->stereo_observed_pairs;
+        const Eigen::Vector3d line = *essential * Eigen::Vector3d(it->second.x, it->second.y, 1.0);
+        const auto &K = camera_calib.at(cam_id_right)->get_K();
+        const double den = std::hypot(line.x() / K(0, 0), line.y() / K(1, 1));
+        const double numerator = std::abs(line.dot(Eigen::Vector3d(npt_r.x, npt_r.y, 1.0)));
+        if (den > 1e-12 && std::isfinite(numerator) && std::isfinite(den)) {
+          const double px = numerator / den;
+          if (profile) {
+            profile->stereo_epipolar_over2px += px > 2.0;
+            profile->stereo_epipolar_max_px = std::max(px, profile->stereo_epipolar_max_px);
+          }
+        } else if (profile) {
+          ++profile->stereo_epipolar_undefined;
+        }
+      }
+    }
     database->update_feature(good_ids_right.at(i), message.timestamp, cam_id_right, good_right.at(i).pt.x, good_right.at(i).pt.y, npt_r.x,
                              npt_r.y);
   }
@@ -378,6 +621,29 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     pts_last[cam_id_right] = good_right;
     ids_last[cam_id_left] = good_ids_left;
     ids_last[cam_id_right] = good_ids_right;
+  }
+  count_survivors(good_ids_left, good_ids_right);
+  merge.stop();
+  if (profile) { profile->tracked_left = good_left.size(); profile->tracked_right = good_right.size(); }
+  if (ahead && (!good_left.empty() || !good_right.empty())) {
+    // One bounded job, not a frame queue. Never read live calibration, advance
+    // the shared feature ID, or publish observations from the background lane.
+    if (!replenish_lane) replenish_lane = std::make_shared<ReplenishLane>();
+    auto w = std::make_shared<ReplenishResult>();
+    w->stamp = message.timestamp; w->left = cam_id_left; w->right = cam_id_right;
+    w->quota = num_features; w->first_id = currid.load(); w->profiled = profile != nullptr;
+    w->source_left = good_ids_left; w->source_right = good_ids_right;
+    w->left_pts.swap(good_left); w->right_pts.swap(good_right);
+    w->left_ids.swap(good_ids_left); w->right_ids.swap(good_ids_right);
+    const StereoDetector detector{num_features, grid_x, grid_y, threshold, min_px_dist, pyr_levels, win_size};
+    replenish_lane->result = w;
+    replenish_lane->done = replenish_lane->worker.submit(std::packaged_task<void()>(
+        [w, detector, imgpyr_left, imgpyr_right, mask_left, mask_right] {
+          std::atomic<size_t> next{w->first_id};
+          detector.run(imgpyr_left, imgpyr_right, mask_left, mask_right, w->left_pts, w->right_pts, w->left_ids, w->right_ids,
+                       next, w->profiled ? &w->timing : nullptr);
+          w->last_id = next.load();
+        }));
   }
   rT6 = boost::posix_time::microsec_clock::local_time();
 
@@ -528,8 +794,18 @@ void TrackKLT::perform_detection_monocular(const std::vector<cv::Mat> &img0pyr, 
 }
 
 void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, const cv::Mat &mask0,
-                                        const cv::Mat &mask1, size_t cam_id_left, size_t cam_id_right, std::vector<cv::KeyPoint> &pts0,
+                                        const cv::Mat &mask1, std::vector<cv::KeyPoint> &pts0,
                                         std::vector<cv::KeyPoint> &pts1, std::vector<size_t> &ids0, std::vector<size_t> &ids1) {
+  StereoDetector{num_features, grid_x, grid_y, threshold, min_px_dist, pyr_levels, win_size}.run(
+      img0pyr, img1pyr, mask0, mask1, pts0, pts1, ids0, ids1,
+      currid, FramePerformance::current());
+}
+
+void StereoDetector::run(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, const cv::Mat &mask0,
+                         const cv::Mat &mask1, std::vector<cv::KeyPoint> &pts0, std::vector<cv::KeyPoint> &pts1,
+                         std::vector<size_t> &ids0, std::vector<size_t> &ids1, std::atomic<size_t> &id_counter, FramePerformance *timing) const {
+  ov_core::FrameTimer replenish(timing, &ov_core::FramePerformance::replenish_ms, "replenish");
+
 
   // Create a 2D occupancy grid for this current image
   // Note that we scale this down, so that each grid point is equal to a set of pixels
@@ -630,6 +906,7 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
     }
     std::vector<cv::KeyPoint> pts0_ext;
     Grider_GRID::perform_griding(img0pyr.at(0), mask0_updated, valid_locs, pts0_ext, num_features, grid_x, grid_y, threshold, true);
+    if (timing) timing->detected_features += pts0_ext.size();
 
     // Now, reject features that are close a current feature
     std::vector<cv::KeyPoint> kpts0_new;
@@ -665,11 +942,11 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
       // NOTE: we have a pretty big window size here since our projection might be bad
       // NOTE: but this might cause failure in cases of repeated textures (eg. checkerboard)
       std::vector<uchar> mask;
-      // perform_matching(img0pyr, img1pyr, kpts0_new, kpts1_new, cam_id_left, cam_id_right, mask);
-      std::vector<float> error;
       cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-      cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0_new, pts1_new, mask, error, win_size, pyr_levels, term_crit,
+      ov_core::FrameTimer match(timing, &ov_core::FramePerformance::stereo_match_ms, "stereo_match");
+      cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0_new, pts1_new, mask, cv::noArray(), win_size, pyr_levels, term_crit,
                                cv::OPTFLOW_USE_INITIAL_FLOW);
+      match.stop();
 
       // Loop through and record only ones that are valid
       for (size_t i = 0; i < pts0_new.size(); i++) {
@@ -685,7 +962,8 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
         //  2) Otherwise we will treat this as just a monocular track of the feature
         // TODO: we should check to see if we can combine this new feature and the one in the right
         // TODO: seems if reject features which overlay with right features already we have very poor tracking perf
-        if (!oob_left && !oob_right && mask[i] == 1) {
+        const bool stereo_ok = !oob_left && !oob_right && mask[i] == 1;
+        if (stereo_ok) {
           // update the uv coordinates
           kpts0_new.at(i).pt = pts0_new.at(i);
           kpts1_new.at(i).pt = pts1_new.at(i);
@@ -693,7 +971,7 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
           pts0.push_back(kpts0_new.at(i));
           pts1.push_back(kpts1_new.at(i));
           // move id forward and append this new point
-          size_t temp = ++currid;
+          size_t temp = ++id_counter;
           ids0.push_back(temp);
           ids1.push_back(temp);
         } else if (!oob_left) {
@@ -702,7 +980,7 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
           // append the new uv coordinate
           pts0.push_back(kpts0_new.at(i));
           // move id forward and append this new point
-          size_t temp = ++currid;
+          size_t temp = ++id_counter;
           ids0.push_back(temp);
         }
       }
@@ -806,6 +1084,7 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
     }
     std::vector<cv::KeyPoint> pts1_ext;
     Grider_GRID::perform_griding(img1pyr.at(0), mask1_updated, valid_locs, pts1_ext, num_features, grid_x, grid_y, threshold, true);
+    if (timing) timing->detected_features += pts1_ext.size();
 
     // Now, reject features that are close a current feature
     for (auto &kpt : pts1_ext) {
@@ -819,7 +1098,7 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
         continue;
       // Else lets add it!
       pts1.push_back(kpt);
-      size_t temp = ++currid;
+      size_t temp = ++id_counter;
       ids1.push_back(temp);
       grid_2d_close1.at<uint8_t>(y_grid, x_grid) = 255;
     }
@@ -827,7 +1106,8 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
 }
 
 void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &kpts0,
-                                std::vector<cv::KeyPoint> &kpts1, size_t id0, size_t id1, std::vector<uchar> &mask_out) {
+                                std::vector<cv::KeyPoint> &kpts1, size_t id0, size_t id1, std::vector<uchar> &mask_out, bool filter_failed_lk,
+                                const Eigen::Matrix3d *rotation, double *rotation_gate, double *lane_flow_ms, double *lane_geometry_ms, bool persistently_weak) {
 
   // We must have equal vectors
   assert(kpts0.size() == kpts1.size());
@@ -853,29 +1133,77 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
 
   // Now do KLT tracking to get the valid new points
   std::vector<uchar> mask_klt;
-  std::vector<float> error;
-  cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-  cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+  // The manager supplies a short-horizon gyro seed. Without it the unmodelled
+  // translation and search displacement can be larger, so retain full LK support.
+  const bool has_rotation = rotation && filter_failed_lk;
+  const auto window = has_rotation ? cv::Size(9, 9) : win_size;
+  const int levels = has_rotation ? std::min(3, pyr_levels) : pyr_levels;
+  cv::TermCriteria term_crit(cv::TermCriteria::COUNT | cv::TermCriteria::EPS,
+                             has_rotation ? 12 : 30, has_rotation ? 0.03 : 0.01);
+  const auto flow_start = lane_flow_ms ? FramePerformance::Clock::now() : FramePerformance::Time{};
+  cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, cv::noArray(), window, levels, term_crit,
+                           cv::OPTFLOW_USE_INITIAL_FLOW);
 
-  // Normalize these points, so we can then do ransac
-  // We don't want to do ransac on distorted image uvs since the mapping is nonlinear
+  if (lane_flow_ms) *lane_flow_ms = FramePerformance::ms(flow_start, std::chrono::steady_clock::now());
+  // Bootstrap uses the original RANSAC sample population. Never accept an LK failure as a track.
+  std::vector<size_t> valid_indices;
   std::vector<cv::Point2f> pts0_n, pts1_n;
-  for (size_t i = 0; i < pts0.size(); i++) {
-    pts0_n.push_back(camera_calib.at(id0)->undistort_cv(pts0.at(i)));
-    pts1_n.push_back(camera_calib.at(id1)->undistort_cv(pts1.at(i)));
+  valid_indices.reserve(pts0.size());
+  pts0_n.reserve(pts0.size());
+  pts1_n.reserve(pts0.size());
+  for (size_t i = 0; i < mask_klt.size(); ++i) {
+    if (filter_failed_lk && !mask_klt[i])
+      continue;
+    valid_indices.push_back(i);
+    pts0_n.push_back(pts0[i]);
+    pts1_n.push_back(pts1[i]);
   }
 
-  // Do RANSAC outlier rejection (note since we normalized the max pixel error is now in the normalized cords)
-  std::vector<uchar> mask_rsc;
-  double max_focallength_img0 = std::max(camera_calib.at(id0)->get_K()(0, 0), camera_calib.at(id0)->get_K()(1, 1));
-  double max_focallength_img1 = std::max(camera_calib.at(id1)->get_K()(0, 0), camera_calib.at(id1)->get_K()(1, 1));
-  double max_focallength = std::max(max_focallength_img0, max_focallength_img1);
-  cv::findFundamentalMat(pts0_n, pts1_n, cv::FM_RANSAC, 2.0 / max_focallength, 0.999, mask_rsc);
-
-  // Loop through and record only ones that are valid
-  for (size_t i = 0; i < mask_klt.size(); i++) {
-    auto mask = (uchar)((i < mask_klt.size() && mask_klt[i] && i < mask_rsc.size() && mask_rsc[i]) ? 1 : 0);
-    mask_out.push_back(mask);
+  const size_t offset = mask_out.size();
+  mask_out.resize(offset + pts0.size(), 0);
+  if (valid_indices.size() >= 10) {
+    normalize_lk_points(*camera_calib.at(id0), pts0_n);
+    normalize_lk_points(*camera_calib.at(id1), pts1_n);
+    const auto &K0 = camera_calib.at(id0)->get_K();
+    const auto &K1 = camera_calib.at(id1)->get_K();
+    const double max_focallength = std::max(std::max(K0(0, 0), K0(1, 1)), std::max(K1(0, 0), K1(1, 1)));
+    // In static/rotation-dominated views translation is poorly constrained. If
+    // EVERY LK survivor agrees with the independently integrated gyro rotation
+    // to half a focal-scaled pixel, there is no need to fit a fundamental matrix.
+    // A single inconsistent ray forces the usual robust fit for the entire set.
+    bool rotation_verified = filter_failed_lk && rotation;
+    const double tol2 = 0.25 / (max_focallength * max_focallength);
+    for (size_t j = 0; rotation_verified && j < valid_indices.size(); ++j) {
+      Eigen::Vector3d ray = (*rotation) * Eigen::Vector3d(pts0_n[j].x, pts0_n[j].y, 1.);
+      rotation_verified = ray.z() > 0 &&
+          (ray.hnormalized() - Eigen::Vector2d(pts1_n[j].x, pts1_n[j].y)).squaredNorm() <= tol2;
+    }
+    if (rotation_verified) {
+      for (auto i : valid_indices) mask_out[offset + i] = 1;
+      if (rotation_gate) *rotation_gate = 1.;
+    } else {
+      std::vector<uchar> mask_rsc;
+      int method = cv::FM_RANSAC;
+      double threshold = 2.0 / max_focallength;
+#if CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 5
+      if (filter_failed_lk) {
+        // USAC's numerical checks expect image-scale coordinates. Isotropic scaling preserves the epipolar geometry.
+        for (auto &p : pts0_n) p *= static_cast<float>(max_focallength);
+        for (auto &p : pts1_n) p *= static_cast<float>(max_focallength);
+        method = cv::USAC_FAST;
+        threshold = 2.0;
+      }
+#endif
+      const auto geometry_start = lane_geometry_ms ? FramePerformance::Clock::now() : FramePerformance::Time{};
+      const bool many_lk_failures = 3 * (mask_klt.size() - valid_indices.size()) >= valid_indices.size();
+      const int iterations = has_rotation && (persistently_weak || many_lk_failures) ? 128 : 1000;
+      const cv::Mat model = cv::findFundamentalMat(pts0_n, pts1_n, method, threshold, 0.999, iterations, mask_rsc);
+      if (lane_geometry_ms) *lane_geometry_ms = FramePerformance::ms(geometry_start, std::chrono::steady_clock::now());
+      if (!model.empty() && mask_rsc.size() == valid_indices.size()) {
+        for (size_t j = 0; j < valid_indices.size(); ++j)
+          mask_out[offset + valid_indices[j]] = mask_klt[valid_indices[j]] && mask_rsc[j];
+      }
+    }
   }
 
   // Copy back the updated positions
