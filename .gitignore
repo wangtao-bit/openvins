@@ -8,3 +8,7 @@ doxgen_generated
 *.swo
 doc
 .vscode
+__pycache__/
+*.pyc
+# X5 run-live output when copied into a checkout
+ov-shake-*/
