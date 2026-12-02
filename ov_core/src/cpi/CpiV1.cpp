@@ -120,6 +120,11 @@ void CpiV1::feed_IMU(double t_0, double t_1, Eigen::Matrix<double, 3, 1> w_m_0, 
   // Update the measurement means
   alpha_tau += beta_tau * delta_t + H_al * a_hat;
   beta_tau += H_be * a_hat;
+  if (means_only_) {
+    R_k2tau = R_k2tau1;
+    q_k2tau = rot_2_quat(R_k2tau);
+    return;
+  }
 
   //==========================================================================
   // BIAS JACOBIANS (ANALYTICAL)

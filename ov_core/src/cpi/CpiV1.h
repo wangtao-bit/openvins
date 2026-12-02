@@ -59,9 +59,10 @@ public:
    * @param sigma_a accelerometer white noise density (m/s^2/sqrt(hz))
    * @param sigma_ab accelerometer random walk (m/s^3/sqrt(hz))
    * @param imu_avg_ if we want to average the imu measurements (IJRR paper did not do this)
+   * @param means_only integrate only rotation, alpha, beta and time for kinematic seeds
    */
-  CpiV1(double sigma_w, double sigma_wb, double sigma_a, double sigma_ab, bool imu_avg_ = false)
-      : CpiBase(sigma_w, sigma_wb, sigma_a, sigma_ab, imu_avg_) {}
+  CpiV1(double sigma_w, double sigma_wb, double sigma_a, double sigma_ab, bool imu_avg_ = false, bool means_only = false)
+      : CpiBase(sigma_w, sigma_wb, sigma_a, sigma_ab, imu_avg_), means_only_(means_only) {}
 
   virtual ~CpiV1() {}
 
@@ -80,6 +81,9 @@ public:
   void feed_IMU(double t_0, double t_1, Eigen::Matrix<double, 3, 1> w_m_0, Eigen::Matrix<double, 3, 1> a_m_0,
                 Eigen::Matrix<double, 3, 1> w_m_1 = Eigen::Matrix<double, 3, 1>::Zero(),
                 Eigen::Matrix<double, 3, 1> a_m_1 = Eigen::Matrix<double, 3, 1>::Zero());
+
+private:
+  const bool means_only_;
 };
 
 } // namespace ov_core
