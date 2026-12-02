@@ -22,16 +22,16 @@
 #include "utils/ConsoleLanguage.h"
 #include "utils/FramePerformance.h"
 #include "TrackKLT.h"
+#include "TemporalStereoMerge.h"
 #include <unordered_set>
 #include <condition_variable>
 #include <future>
 #include <thread>
-#include <typeinfo>
+#include "KeypointRays.h"
 
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
 #include "cam/CamBase.h"
-#include "cam/CamRadtan.h"
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
 #include "utils/opencv_lambda_body.h"
@@ -40,18 +40,6 @@
 using namespace ov_core;
 
 namespace {
-// CamRadtan's scalar undistort_f calls OpenCV once per point. Use the
-// identical CV_32FC2 model in one call per eye; preserve other models' own
-// dispatch (including fisheye) and the order of the RANSAC population.
-void normalize_lk_points(CamBase &camera, std::vector<cv::Point2f> &points) {
-  if (points.empty()) return;
-  if (typeid(camera) == typeid(CamRadtan)) {
-    cv::undistortPoints(points, points, camera.get_K(), camera.get_D());
-  } else {
-    for (auto &point : points) point = camera.undistort_cv(point);
-  }
-}
-
 // One reusable partner for the ordered estimator. No frame queue here: each
 // invocation joins both temporal LK jobs before feature IDs or state are updated.
 class StereoPartner {
@@ -449,8 +437,10 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   if (rotations.size() == message.sensor_ids.size() && rotations[0].trace() < 1. + 2. * std::cos(.0174532925199433)) {
     auto seed = [&](size_t eye, std::vector<cv::KeyPoint> &points) {
       auto &model = camera_calib.at(message.sensor_ids.at(eye));
-      for (auto &kp : points) {
-        auto uv = model->undistort_cv(kp.pt);
+      const auto normalized = detail::keypoint_rays(*model, points);
+      for (size_t j = 0; j < points.size(); ++j) {
+        auto &kp = points[j];
+        const auto &uv = normalized[j];
         Eigen::Vector3d ray = rotations[eye] * Eigen::Vector3d(uv.x, uv.y, 1);
         if (!(ray.z() > 0)) continue;
         auto xy = model->distort_cv(cv::Point2f(ray.x()/ray.z(), ray.y()/ray.z()));
@@ -538,68 +528,23 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   std::vector<cv::KeyPoint> good_left, good_right;
   std::vector<size_t> good_ids_left, good_ids_right;
 
-  // Loop through all left points
-  for (size_t i = 0; i < pts_left_new.size(); i++) {
-    // Ensure we do not have any bad KLT tracks (i.e., points are negative)
-    if (pts_left_new.at(i).pt.x < 0 || pts_left_new.at(i).pt.y < 0 || (int)pts_left_new.at(i).pt.x > img_left.cols ||
-        (int)pts_left_new.at(i).pt.y > img_left.rows)
-      continue;
-    // See if we have the same feature in the right
-    bool found_right = false;
-    size_t index_right = 0;
-    for (size_t n = 0; n < ids_right_old.size(); n++) {
-      if (ids_left_old.at(i) == ids_right_old.at(n)) {
-        found_right = true;
-        index_right = n;
-        break;
-      }
-    }
-    // If it is a good track, and also tracked from left to right
-    // Else track it as a mono feature in just the left image
-    if (mask_ll[i] && found_right && mask_rr[index_right]) {
-      // Ensure we do not have any bad KLT tracks (i.e., points are negative)
-      if (pts_right_new.at(index_right).pt.x < 0 || pts_right_new.at(index_right).pt.y < 0 ||
-          (int)pts_right_new.at(index_right).pt.x >= img_right.cols || (int)pts_right_new.at(index_right).pt.y >= img_right.rows)
-        continue;
-      good_left.push_back(pts_left_new.at(i));
-      good_right.push_back(pts_right_new.at(index_right));
-      good_ids_left.push_back(ids_left_old.at(i));
-      good_ids_right.push_back(ids_right_old.at(index_right));
-      // PRINT_DEBUG("adding to stereo - %u , %u\n", ids_left_old.at(i), ids_right_old.at(index_right));
-    } else if (mask_ll[i]) {
-      good_left.push_back(pts_left_new.at(i));
-      good_ids_left.push_back(ids_left_old.at(i));
-      // PRINT_DEBUG("adding to left - %u \n",ids_left_old.at(i));
-    }
-  }
-
-  // Loop through all right points
-  for (size_t i = 0; i < pts_right_new.size(); i++) {
-    // Ensure we do not have any bad KLT tracks (i.e., points are negative)
-    if (pts_right_new.at(i).pt.x < 0 || pts_right_new.at(i).pt.y < 0 || (int)pts_right_new.at(i).pt.x >= img_right.cols ||
-        (int)pts_right_new.at(i).pt.y >= img_right.rows)
-      continue;
-    // See if we have the same feature in the right
-    bool added_already = (std::find(good_ids_right.begin(), good_ids_right.end(), ids_right_old.at(i)) != good_ids_right.end());
-    // If it has not already been added as a good feature, add it as a mono track
-    if (mask_rr[i] && !added_already) {
-      good_right.push_back(pts_right_new.at(i));
-      good_ids_right.push_back(ids_right_old.at(i));
-      // PRINT_DEBUG("adding to right - %u \n", ids_right_old.at(i));
-    }
-  }
+  detail::merge_temporal_stereo(pts_left_new, ids_left_old, mask_ll, img_left.size(),
+                                pts_right_new, ids_right_old, mask_rr, img_right.size(),
+                                good_left, good_ids_left, good_right, good_ids_right);
 
   const bool audit = profile && essential;
   std::unordered_map<size_t, cv::Point2f> left_rays;
   if (audit) left_rays.reserve(good_left.size());
+  const auto normalized_left = detail::keypoint_rays(*camera_calib.at(cam_id_left), good_left);
+  const auto normalized_right = detail::keypoint_rays(*camera_calib.at(cam_id_right), good_right);
   for (size_t i = 0; i < good_left.size(); i++) {
-    cv::Point2f npt_l = camera_calib.at(cam_id_left)->undistort_cv(good_left.at(i).pt);
+    const auto &npt_l = normalized_left[i];
     if (audit) left_rays.emplace(good_ids_left[i], npt_l);
     database->update_feature(good_ids_left.at(i), message.timestamp, cam_id_left, good_left.at(i).pt.x, good_left.at(i).pt.y, npt_l.x,
                              npt_l.y);
   }
   for (size_t i = 0; i < good_right.size(); i++) {
-    cv::Point2f npt_r = camera_calib.at(cam_id_right)->undistort_cv(good_right.at(i).pt);
+    const auto &npt_r = normalized_right[i];
     if (audit) {
       const auto it = left_rays.find(good_ids_right[i]);
       if (it != left_rays.end()) {
@@ -1183,8 +1128,8 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   const size_t offset = mask_out.size();
   mask_out.resize(offset + pts0.size(), 0);
   if (valid_indices.size() >= 10) {
-    normalize_lk_points(*camera_calib.at(id0), pts0_n);
-    normalize_lk_points(*camera_calib.at(id1), pts1_n);
+    detail::normalize_points(*camera_calib.at(id0), pts0_n);
+    detail::normalize_points(*camera_calib.at(id1), pts1_n);
     const auto &K0 = camera_calib.at(id0)->get_K();
     const auto &K1 = camera_calib.at(id1)->get_K();
     const double max_focallength = std::max(std::max(K0(0, 0), K0(1, 1)), std::max(K1(0, 0), K1(1, 1)));
