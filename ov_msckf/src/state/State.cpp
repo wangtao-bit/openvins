@@ -147,7 +147,7 @@ State::State(StateOptions &options) {
     }
   }
   if (_options.do_calib_camera_timeoffset) {
-    _Cov(_calib_dt_CAMtoIMU->id(), _calib_dt_CAMtoIMU->id()) = std::pow(0.01, 2);
+    _Cov(_calib_dt_CAMtoIMU->id(), _calib_dt_CAMtoIMU->id()) = std::pow(_options.calib_cam_timeoffset_prior_sigma, 2);
   }
   if (_options.do_calib_camera_pose) {
     for (int i = 0; i < _options.num_cameras; i++) {

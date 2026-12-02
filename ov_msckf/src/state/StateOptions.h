@@ -22,6 +22,8 @@
 #ifndef OV_MSCKF_STATE_OPTIONS_H
 #define OV_MSCKF_STATE_OPTIONS_H
 
+#include <cmath>
+
 #include "types/LandmarkRepresentation.h"
 #include "utils/opencv_yaml_parse.h"
 #include "utils/print.h"
@@ -51,6 +53,9 @@ struct StateOptions {
 
   /// Bool to determine whether or not to calibrate camera to IMU time offset
   bool do_calib_camera_timeoffset = false;
+
+  /// Initial 1-sigma uncertainty (seconds) of the online camera-to-IMU time offset; not the offset itself.
+  double calib_cam_timeoffset_prior_sigma = 0.01;
 
   /// Bool to determine whether or not to calibrate the IMU intrinsics
   bool do_calib_imu_intrinsics = false;
@@ -115,6 +120,7 @@ struct StateOptions {
       parser->parse_config("calib_cam_extrinsics", do_calib_camera_pose);
       parser->parse_config("calib_cam_intrinsics", do_calib_camera_intrinsics);
       parser->parse_config("calib_cam_timeoffset", do_calib_camera_timeoffset);
+      parser->parse_config("calib_cam_timeoffset_prior_sigma", calib_cam_timeoffset_prior_sigma, false);
       parser->parse_config("calib_imu_intrinsics", do_calib_imu_intrinsics);
       parser->parse_config("calib_imu_g_sensitivity", do_calib_imu_g_sensitivity);
 
@@ -160,6 +166,14 @@ struct StateOptions {
     PRINT_DEBUG("  - calib_cam_extrinsics: %d\n", do_calib_camera_pose);
     PRINT_DEBUG("  - calib_cam_intrinsics: %d\n", do_calib_camera_intrinsics);
     PRINT_DEBUG("  - calib_cam_timeoffset: %d\n", do_calib_camera_timeoffset);
+    if (do_calib_camera_timeoffset) {
+      const double variance = calib_cam_timeoffset_prior_sigma * calib_cam_timeoffset_prior_sigma;
+      if (!(calib_cam_timeoffset_prior_sigma > 0. && variance > 0. && std::isfinite(variance))) {
+        PRINT_ERROR(RED "invalid calib_cam_timeoffset_prior_sigma: expected positive seconds with finite, nonzero variance\n" RESET);
+        std::exit(EXIT_FAILURE);
+      }
+      PRINT_DEBUG("  - calib_cam_timeoffset_prior_sigma: %.8g s\n", calib_cam_timeoffset_prior_sigma);
+    }
     PRINT_DEBUG("  - calib_imu_intrinsics: %d\n", do_calib_imu_intrinsics);
     PRINT_DEBUG("  - calib_imu_g_sensitivity: %d\n", do_calib_imu_g_sensitivity);
     PRINT_DEBUG("  - imu_model: %d\n", imu_model);
