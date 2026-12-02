@@ -22,6 +22,7 @@
 #include "utils/ConsoleLanguage.h"
 #include "utils/FramePerformance.h"
 #include "VioManager.h"
+#include "core/DriftTrace.h"
 
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
@@ -262,6 +263,11 @@ void VioManager::prepare_ordered_camera(const ov_core::CameraData &message, Prep
 
 void VioManager::track_image_and_update(const ov_core::CameraData &message_const, PreparedKltFrame *prepared) {
 
+  auto *trace = DriftTrace::current();
+  if (trace && is_initialized_vio) {
+    trace->capture(DriftTrace::Start, state);
+    trace->zero = !updaterZUPT ? "未启用" : (params.zupt_only_at_beginning && has_moved_since_zupt ? "仅启动时检查" : "沿用同刻判定");
+  }
   // Start timing
   rT1 = boost::posix_time::microsec_clock::local_time();
 
@@ -327,9 +333,11 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
     // If the same state time, use the previous timestep decision
     if (state->_timestamp != message.timestamp) {
       did_zupt_update = updaterZUPT->try_update(state, message.timestamp);
+      if (trace) trace->capture(DriftTrace::Zupt, state);
     }
     if (did_zupt_update) {
       assert(state->_timestamp == message.timestamp);
+      if (trace) { trace->route = "零速分支"; trace->capture(DriftTrace::End, state); }
       propagator->clean_old_imu_measurements(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0) - 0.10);
       updaterZUPT->clean_old_imu_measurements(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0) - 0.10);
       propagator->invalidate_cache();
@@ -349,7 +357,9 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
   }
 
   // Call on our propagate and update function
+  if (trace && std::isnan(trace->snap[DriftTrace::Start].stamp)) trace->capture(DriftTrace::Start, state);
   do_feature_propagate_update(message);
+  if (trace) trace->capture(DriftTrace::End, state);
 }
 
 void VioManager::do_feature_propagate_update(const ov_core::CameraData &message) {
@@ -359,7 +369,9 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   //===================================================================================
 
   // Return if the camera measurement is out of order
+  auto *trace = DriftTrace::current();
   if (state->_timestamp > message.timestamp) {
+    if (trace) trace->route = "图像时间倒退";
     PRINT_WARNING(OV_CONSOLE_TEXT(YELLOW "image received out of order, unable to do anything (prop dt = %3f)\n" RESET,
             YELLOW "图像时间倒退，无法处理（传播时间差 %3f 秒）。\n" RESET),
                   (message.timestamp - state->_timestamp));
@@ -373,6 +385,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   if (state->_timestamp != message.timestamp) {
     ov_core::FrameTimer prop(ov_core::FramePerformance::current(), &ov_core::FramePerformance::imu_propagation_ms, "imu_propagation");
     propagator->propagate_and_clone(state, message.timestamp);
+    if (trace) trace->capture(DriftTrace::Prop, state);
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
   ov_core::FrameTimer select(ov_core::FramePerformance::current(), &ov_core::FramePerformance::feature_select_ms, "feature_select");
@@ -382,6 +395,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // This isn't super ideal, but it keeps the logic after this easier...
   // We can start processing things when we have at least 5 clones since we can start triangulating things...
   if ((int)state->_clones_IMU.size() < std::min(state->_options.max_clone_size, 5)) {
+    if (trace) trace->route = "等待历史位姿";
     PRINT_DEBUG("waiting for enough clone states (%d of %d)....\n", (int)state->_clones_IMU.size(),
                 std::min(state->_options.max_clone_size, 5));
     return;
@@ -389,6 +403,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
 
   // Return if we where unable to propagate
   if (state->_timestamp != message.timestamp) {
+    if (trace) trace->route = "传播未到图像时刻";
     PRINT_WARNING(OV_CONSOLE_TEXT(RED "[PROP]: Propagator unable to propagate the state forward in time!\n" RESET,
             RED "【状态传播】无法将状态向前传播。\n" RESET));
     PRINT_WARNING(OV_CONSOLE_TEXT(RED "[PROP]: It has been %.3f since last time we propagated\n" RESET,
@@ -564,6 +579,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   if (auto *p = ov_core::FramePerformance::current()) p->msckf_candidates = featsup_MSCKF.size();
   ov_core::FrameTimer msckf(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_total_ms, "msckf_total");
   updaterMSCKF->update(state, featsup_MSCKF);
+  if (trace) { trace->route = "视觉分支"; trace->capture(DriftTrace::Msckf, state); }
   msckf.stop();
   propagator->invalidate_cache();
   rT4 = boost::posix_time::microsec_clock::local_time();
@@ -572,6 +588,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // NOTE: that we provide the option here to do a *sequential* update
   // NOTE: this will be a lot faster but won't be as accurate.
   std::vector<std::shared_ptr<Feature>> feats_slam_UPDATE_TEMP;
+  if (trace) trace->slam_input = feats_slam_UPDATE.size();
   while (!feats_slam_UPDATE.empty()) {
     // Get sub vector of the features we will update with
     std::vector<std::shared_ptr<Feature>> featsup_TEMP;
@@ -585,10 +602,13 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     feats_slam_UPDATE_TEMP.insert(feats_slam_UPDATE_TEMP.end(), featsup_TEMP.begin(), featsup_TEMP.end());
     propagator->invalidate_cache();
   }
+  if (trace && trace->slam_input) trace->capture(DriftTrace::Slam, state);
   feats_slam_UPDATE = feats_slam_UPDATE_TEMP;
   rT5 = boost::posix_time::microsec_clock::local_time();
   ov_core::FrameTimer delay(ov_core::FramePerformance::current(), &ov_core::FramePerformance::delayed_init_ms, "delayed_init");
+  const bool trace_delay = trace && !feats_slam_DELAYED.empty();
   updaterSLAM->delayed_init(state, feats_slam_DELAYED);
+  if (trace_delay) { trace->new_used = feats_slam_DELAYED.size(); trace->capture(DriftTrace::NewLandmarks, state); }
   delay.stop();
   ov_core::FrameTimer marg(ov_core::FramePerformance::current(), &ov_core::FramePerformance::marginalization_ms, "marginalization");
   rT6 = boost::posix_time::microsec_clock::local_time();

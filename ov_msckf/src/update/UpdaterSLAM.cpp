@@ -20,6 +20,7 @@
  */
 
 #include "UpdaterSLAM.h"
+#include "core/DriftTrace.h"
 
 #include "UpdaterHelper.h"
 
@@ -419,6 +420,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
       continue;
     }
 
+    if (auto *t = DriftTrace::current()) t->slam_gate.observe(feat.featid, chi2, chi2_multipler * chi2_check);
     // Debug print when we are going to update the aruco tags
     if ((int)feat.featid < state->_options.max_aruco_features) {
       PRINT_DEBUG("[SLAM-UP]: accepted aruco tag %d for chi2 thresh (%.3f < %.3f)\n", (int)feat.featid, chi2, chi2_multipler * chi2_check);
@@ -468,6 +470,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
 
   // 5. With all good SLAM features update the state
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+  if (auto *t = DriftTrace::current()) t->slam_used += feature_vec.size();
   rT3 = boost::posix_time::microsec_clock::local_time();
 
   // Debug print timing information

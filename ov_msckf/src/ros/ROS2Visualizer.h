@@ -47,6 +47,7 @@
 
 #include "utils/sensor_data.h"
 #include "utils/FramePerformance.h"
+#include "core/DriftTrace.h"
 #include <condition_variable>
 #include <thread>
 #include <atomic>
@@ -261,13 +262,15 @@ protected:
   };
   EyeInputStats eye_input[2];
   cv::Mat unmasked_eye[2];
-  bool profile_enabled = false;
+  bool profile_enabled = false, drift_enabled = false;
+  std::ofstream drift_file, drift_log;
   std::deque<Perf> pending_profile; // one per queued stereo pair, guarded by camera_queue_mtx
   struct DiagnosticJob {
     Perf row;
     size_t number, trail_points, skips;
     double est, viz, backlog;
     std::string console;
+    std::unique_ptr<DriftTrace> drift;
   };
   std::thread diagnostics_worker;
   std::mutex diagnostics_mtx;

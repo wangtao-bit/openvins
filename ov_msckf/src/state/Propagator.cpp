@@ -20,6 +20,7 @@
  */
 
 #include "Propagator.h"
+#include "core/DriftTrace.h"
 #include "utils/FramePerformance.h"
 
 #include "state/State.h"
@@ -132,6 +133,7 @@ void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timest
 
   // Loop through all IMU messages, and use them to move the state forward in time
   // This uses the zero'th order quat, and then constant acceleration discrete
+  if (auto *t = DriftTrace::current()) t->propagation_input(prop_data);
   if (prop_data.size() > 1) {
     if (auto *p = ov_core::FramePerformance::current()) p->imu_propagation_samples += prop_data.size();
     for (size_t i = 0; i < prop_data.size() - 1; i++) {

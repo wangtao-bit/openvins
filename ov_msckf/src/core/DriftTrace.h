@@ -1,0 +1,79 @@
+#ifndef OV_MSCKF_DRIFT_TRACE_H
+#define OV_MSCKF_DRIFT_TRACE_H
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <ostream>
+
+namespace ov_msckf {
+// Scoped to a single ordered-camera invocation; never read mutable state on the output thread.
+struct DriftTrace {
+  static constexpr double na = std::numeric_limits<double>::quiet_NaN();
+  enum Step { Start, Zupt, Prop, Msckf, Slam, NewLandmarks, End, Count };
+  struct Snapshot {
+    double stamp = na;
+    std::array<double, 3> p{na,na,na}, v{na,na,na};
+  };
+  std::array<Snapshot, Count> snap;
+  std::array<double, 4> q{na,na,na,na};
+  std::array<double, 3> bg{na,na,na}, ba{na,na,na};
+  const char *route = "等初始化", *zero = "未尝试";
+  int disp_n = -1, disp_pass = -1, ms_used = 0, slam_input = 0, slam_used = 0, new_used = 0;
+  double chi = na, chi_limit = na, speed = na, speed_limit = na, disp = na, disp_limit = na;
+  double imu_gap_ms = na, imu_w = na, imu_a = na;
+  // Highest normalized innovation among tracks passing each gate, not proof the track was wrong.
+  struct GatePeak {
+    long long id = -1;
+    double ratio = na;
+    void observe(size_t feature, double chi2, double limit) {
+      if (limit <= 0 || !std::isfinite(chi2 / limit)) return;
+      if (id < 0 || chi2 / limit > ratio) { id = feature; ratio = chi2 / limit; }
+    }
+  } ms_gate, slam_gate;
+  static DriftTrace *&current() { static thread_local DriftTrace *trace = nullptr; return trace; }
+  struct Scope {
+    DriftTrace *previous;
+    explicit Scope(DriftTrace *trace) : previous(current()) { current() = trace; }
+    ~Scope() { current() = previous; }
+  };
+  template<class StatePtr> void capture(Step step, const StatePtr &s) {
+    auto &x = snap[step];
+    x.stamp = s->_timestamp;
+    const auto p = s->_imu->pos(), v = s->_imu->vel();
+    std::copy_n(p.data(), 3, x.p.begin()); std::copy_n(v.data(), 3, x.v.begin());
+    if (step == End) {
+      const auto quat = s->_imu->quat(); const auto g = s->_imu->bias_g(), a = s->_imu->bias_a();
+      std::copy_n(quat.data(), 4, q.begin()); std::copy_n(g.data(), 3, bg.begin()); std::copy_n(a.data(), 3, ba.begin());
+    }
+  }
+  // Raw (uncorrected) interpolated/bounding measurements selected for normal propagation, not the ZUPT window.
+  template<class Samples> void propagation_input(const Samples &data) {
+    if (data.empty()) return;
+    imu_w = imu_a = 0;
+    if (data.size() > 1) imu_gap_ms = 0;
+    for (size_t i = 0; i < data.size(); ++i) {
+      imu_w = std::max(imu_w, data[i].wm.norm()); imu_a = std::max(imu_a, data[i].am.norm());
+      if (i) imu_gap_ms = std::max(imu_gap_ms, 1000 * (data[i].timestamp - data[i-1].timestamp));
+    }
+  }
+  static void header(std::ostream &o) {
+    o << "frame,cam_s,pose_stamp_ns,route,zupt,chi2,chi2_limit,gate_speed_mps,speed_limit_mps,disparity_px,disparity_limit_px,disparity_n,disparity_pass,msckf_used,slam_candidates,slam_used,landmarks_added,prop_max_gap_ms,prop_max_gyro_radps,prop_max_accel_mps2,ms_pass_peak_id,ms_pass_peak_chi2_ratio,slam_pass_peak_id,slam_pass_peak_chi2_ratio";
+    for (auto name : {"start","zupt","prop","msckf","slam","new_landmarks","end"})
+      for (auto field : {"state_s","px_m","py_m","pz_m","vx_mps","vy_mps","vz_mps"}) o << ',' << name << '_' << field;
+    o << ",end_qx,end_qy,end_qz,end_qw,end_bgx_radps,end_bgy_radps,end_bgz_radps,end_bax_mps2,end_bay_mps2,end_baz_mps2\n";
+  }
+  void write(std::ostream &o, size_t frame, double cam, long long pose_ns) const {
+    o << frame << ',' << cam << ',' << pose_ns << ',' << route << ',' << zero << ',' << chi << ',' << chi_limit << ',' << speed << ',' << speed_limit
+      << ',' << disp << ',' << disp_limit << ',' << disp_n << ',' << disp_pass << ',' << ms_used << ',' << slam_input << ',' << slam_used << ',' << new_used
+      << ',' << imu_gap_ms << ',' << imu_w << ',' << imu_a << ',' << ms_gate.id << ',' << ms_gate.ratio << ',' << slam_gate.id << ',' << slam_gate.ratio;
+    for (const auto &s : snap) { o << ',' << s.stamp; for (auto x : s.p) o << ',' << x; for (auto x : s.v) o << ',' << x; }
+    for (auto x : q) o << ',' << x;
+    for (auto x : bg) o << ',' << x;
+    for (auto x : ba) o << ',' << x;
+    o << '\n';
+  }
+};
+} // namespace ov_msckf
+#endif

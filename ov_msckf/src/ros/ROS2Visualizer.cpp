@@ -37,6 +37,8 @@
 #include "utils/dataset_reader.h"
 #include "utils/print.h"
 #include "utils/FrameConsole.h"
+#include "DriftConsole.h"
+#include <cstdlib>
 #include "utils/sensor_data.h"
 
 using namespace ov_core;
@@ -240,6 +242,15 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
       profile_enabled = true;
       performance_file.precision(17);
       Perf::header(performance_file);
+      const char *flag = std::getenv("OV_DRIFT_TRACE");
+      drift_enabled = flag && std::strcmp(flag, "1") == 0;
+      if (drift_enabled) {
+        drift_file.open(filename + ".drift.csv");
+        drift_log.open(filename + ".drift.log");
+        if (!drift_file || !drift_log) throw std::runtime_error("无法打开漂移记录文件：" + filename);
+        drift_file.precision(17);
+        DriftTrace::header(drift_file);
+      }
 
     }
     auto params = _app->get_params();
@@ -877,6 +888,11 @@ void ROS2Visualizer::stop_ordered() {
   }
   diagnostics_ready.notify_one();
   diagnostics_worker.join();
+  if (drift_enabled) {
+    drift_log << "【记录结束】诊断队列丢弃=" << diagnostics_dropped << " 帧\n";
+    drift_file.close(); drift_log.close();
+    if (!drift_file || !drift_log) RCLCPP_ERROR(_node->get_logger(), "漂移记录未完整写入，请检查磁盘空间。");
+  }
   if (console_write_failures) RCLCPP_WARN(_node->get_logger(), OV_CONSOLE_TEXT("console frame logs not fully written=%zu (output sink unavailable)",
             "【日志】有 %zu 帧的日志未完整写入（输出端不可用）。"), console_write_failures);
   if (diagnostics_dropped) RCLCPP_WARN(_node->get_logger(), OV_CONSOLE_TEXT("diagnostic jobs omitted (profile or console)=%zu",
@@ -982,6 +998,9 @@ void ROS2Visualizer::write_incident() {
 // Slow output devices must not hold the frame FIFO. Only diagnostic records
 // may be lost if the writer stays blocked; counted and reported at shutdown.
 void ROS2Visualizer::diagnostics_loop() {
+  std::string last_zero;
+  size_t last_print = 0;
+  bool write_error = false;
   for (;;) {
     std::deque<DiagnosticJob> batch;
     {
@@ -1006,6 +1025,21 @@ void ROS2Visualizer::diagnostics_loop() {
         for (const auto &span : row.spans)
           stage_file << row.timestamp << ',' << span.name << ',' << std::chrono::duration<double>(span.begin.time_since_epoch()).count()
                      << ',' << std::chrono::duration<double>(span.end.time_since_epoch()).count() << '\n';
+      }
+      if (job.drift) {
+        const auto &t = *job.drift;
+        t.write(drift_file, job.number, row.timestamp, row.pose_stamp_ns);
+        if (last_print == 0 || job.number - last_print >= 30 || (last_zero != t.zero && job.number - last_print >= 8)) {
+          const auto text = drift_summary(t, row, job.number);
+          drift_log << text << '\n';
+          drift_log.flush(); drift_file.flush();
+          RCLCPP_INFO(_node->get_logger(), "%s", text.c_str());
+          last_zero = t.zero; last_print = job.number;
+        }
+        if (!write_error && (!drift_log || !drift_file)) {
+          write_error = true;
+          RCLCPP_ERROR(_node->get_logger(), "漂移记录写入失败，本次数据可能不完整。请检查磁盘空间。");
+        }
       }
       if (profile_enabled && job.number % 30 == 0)
         RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("profile stamp=%.6f %s compute=%.2f queue=%.2f imu_wait=%.2f klt_wall=%.2f "
@@ -1137,7 +1171,13 @@ void ROS2Visualizer::ordered_loop() {
     for (const auto &imu : batch) _app->feed_measurement_imu(imu);
     imu_fed += batch.size();
     mark_worker_phase(WorkerPhase::Estimating);
-    _app->feed_measurement_camera(cam, prepared.get());
+    auto drift = drift_enabled ? std::make_unique<DriftTrace>() : nullptr;
+    if (drift) {
+      DriftTrace::Scope scope(drift.get());
+      _app->feed_measurement_camera(cam, prepared.get());
+    } else {
+      _app->feed_measurement_camera(cam, prepared.get());
+    }
     if (_app->get_state()->_options.do_calib_camera_timeoffset) {
       // Only this worker reads EKF state. Hand the post-update time shift to
       // ingress under the FIFO lock before it is used for the next exposure.
@@ -1179,7 +1219,7 @@ void ROS2Visualizer::ordered_loop() {
       {
         std::lock_guard<std::mutex> lock(diagnostics_mtx);
         if (diagnostics_queue.size() < 512)
-          diagnostics_queue.push_back({std::move(row), frames_done, live_path.size(), overload_skips, max_est_ms, max_viz_ms, max_backlog_ms, std::move(console.text)});
+          diagnostics_queue.push_back({std::move(row), frames_done, live_path.size(), overload_skips, max_est_ms, max_viz_ms, max_backlog_ms, std::move(console.text), std::move(drift)});
         else
           ++diagnostics_dropped;
       }

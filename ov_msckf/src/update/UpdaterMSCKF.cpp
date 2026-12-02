@@ -21,6 +21,7 @@
 
 #include "utils/FramePerformance.h"
 #include "UpdaterMSCKF.h"
+#include "core/DriftTrace.h"
 
 #include "UpdaterHelper.h"
 
@@ -255,6 +256,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       continue;
     }
 
+    if (auto *t = DriftTrace::current()) t->ms_gate.observe(feat.featid, chi2, _options.chi2_multipler * chi2_check);
     if (auto *p = ov_core::FramePerformance::current()) ++p->msckf_inliers;
     // We are good!!! Append to our large H vector
     size_t ct_hx = 0;
@@ -309,6 +311,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   // 6. With all good features update the state
   ov_core::FrameTimer ekf(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_update_ms);
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+  if (auto *t = DriftTrace::current()) t->ms_used += feature_vec.size();
   ekf.stop();
   rT5 = boost::posix_time::microsec_clock::local_time();
 

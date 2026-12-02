@@ -21,6 +21,7 @@
 
 #include "utils/ConsoleLanguage.h"
 #include "UpdaterZeroVelocity.h"
+#include "core/DriftTrace.h"
 
 #include "UpdaterHelper.h"
 
@@ -65,14 +66,17 @@ UpdaterZeroVelocity::UpdaterZeroVelocity(UpdaterOptions &options, NoiseManager &
 
 bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timestamp) {
 
+  auto *trace = DriftTrace::current();
   // Return if we don't have any imu data yet
   if (imu_data.empty()) {
+    if (trace) trace->zero = "无惯性数据";
     last_zupt_state_timestamp = 0.0;
     return false;
   }
 
   // Return if the state is already at the desired time
   if (state->_timestamp == timestamp) {
+    if (trace) trace->zero = "同一时刻";
     last_zupt_state_timestamp = 0.0;
     return false;
   }
@@ -102,6 +106,7 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
 
   // Check that we have at least one measurement to propagate with
   if (imu_recent.size() < 2) {
+    if (trace) trace->zero = "惯性样本不足";
     PRINT_WARNING(OV_CONSOLE_TEXT(RED "[ZUPT]: There are no IMU data to check for zero velocity with!!\n" RESET,
             RED "【零速更新】无惯性数据，无法判断是否静止。\n" RESET));
     last_zupt_state_timestamp = 0.0;
@@ -184,6 +189,7 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
   // Compress the system (we should be over determined)
   UpdaterHelper::measurement_compress_inplace(H, res);
   if (H.rows() < 1) {
+    if (trace) trace->zero = "无有效约束";
     return false;
   }
 
@@ -232,6 +238,7 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
 
     // Check if this disparity is enough to be classified as moving
     disparity_passed = (disp_avg < _zupt_max_disparity && num_features > 20);
+    if (trace) { trace->disp = disp_avg; trace->disp_limit = _zupt_max_disparity; trace->disp_n = num_features; trace->disp_pass = disparity_passed; }
     if (disparity_passed) {
       PRINT_INFO(OV_CONSOLE_TEXT(CYAN "[ZUPT]: passed disparity (%.3f < %.3f, %d features)\n" RESET,
             CYAN "【零速更新】图像位移检验通过：%.3f < %.3f 像素，特征点 %d 个\n" RESET), disp_avg, _zupt_max_disparity, (int)num_features);
@@ -241,11 +248,16 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
     }
   }
 
+  if (trace) {
+    trace->chi = chi2; trace->chi_limit = _options.chi2_multipler * chi2_check;
+    trace->speed = state->_imu->vel().norm(); trace->speed_limit = _zupt_max_velocity;
+  }
   // Check if we are currently zero velocity
   // We need to pass the chi2 and not be above our velocity threshold
   if (!disparity_passed && (chi2 > _options.chi2_multipler * chi2_check || state->_imu->vel().norm() > _zupt_max_velocity)) {
     last_zupt_state_timestamp = 0.0;
     last_zupt_count = 0;
+    if (trace) trace->zero = trace->speed > trace->speed_limit ? (chi2 > trace->chi_limit ? "拒绝：速度和卡方超限" : "拒绝：速度超限") : "拒绝：卡方超限";
     PRINT_DEBUG(OV_CONSOLE_TEXT(YELLOW "[ZUPT]: rejected |v_IinG| = %.3f (chi2 %.3f > %.3f)\n" RESET,
             YELLOW "【零速更新】未接受静止判断：估计速度=%.3f 米/秒，卡方值=%.3f，门限=%.3f\n" RESET), state->_imu->vel().norm(), chi2,
                 _options.chi2_multipler * chi2_check);
@@ -333,5 +345,6 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
   // Finally return
   last_zupt_state_timestamp = timestamp;
   last_zupt_count++;
+  if (trace) trace->zero = disparity_passed ? "接受：图像判据通过" : "接受：惯性与速度判据通过";
   return true;
 }
