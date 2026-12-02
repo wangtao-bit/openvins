@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
 #include "InertialInitializer.h"
 
 #ifndef __ANDROID__
@@ -120,12 +121,14 @@ bool InertialInitializer::initialize(double &timestamp, Eigen::MatrixXd &covaria
     // Return if we can't compute the disparity
     int feat_thresh = 15;
     if (num_features0 < feat_thresh || num_features1 < feat_thresh) {
-      PRINT_WARNING(YELLOW "[init]: not enough feats to compute disp: %d,%d < %d\n" RESET, num_features0, num_features1, feat_thresh);
+      PRINT_WARNING(OV_CONSOLE_TEXT(YELLOW "[init]: not enough feats to compute disp: %d,%d < %d\n" RESET,
+            YELLOW "【初始化】两段图像的有效特征点数为 %d、%d；每段至少需要 %d 个，暂不能计算图像位移。\n" RESET), num_features0, num_features1, feat_thresh);
       return false;
     }
 
     // Check if it passed our check!
-    PRINT_INFO(YELLOW "[init]: disparity is %.3f,%.3f (%.2f thresh)\n" RESET, avg_disp0, avg_disp1, params.init_max_disparity);
+    PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init]: disparity is %.3f,%.3f (%.2f thresh)\n" RESET,
+            YELLOW "【初始化】两段平均图像位移：%.3f、%.3f 像素（门限 %.2f 像素）\n" RESET), avg_disp0, avg_disp1, params.init_max_disparity);
     disparity_detected_moving_1to0 = (avg_disp0 > params.init_max_disparity);
     disparity_detected_moving_2to1 = (avg_disp1 > params.init_max_disparity);
   }
@@ -150,10 +153,13 @@ bool InertialInitializer::initialize(double &timestamp, Eigen::MatrixXd &covaria
     PRINT_ERROR(RED "[init]: DYNAMIC INITIALIZER not available on Android (Ceres Solver not included)\n" RESET);
 #endif
   } else {
-    std::string msg = (has_jerk) ? "" : "no accel jerk detected";
+    std::string msg = (has_jerk) ? "" : OV_CONSOLE_TEXT("no accel jerk detected",
+            "未检测到加速度突变");
     msg += (has_jerk || is_still) ? "" : ", ";
-    msg += (is_still) ? "" : "platform moving too much";
-    PRINT_INFO(YELLOW "[init]: failed static init: %s\n" RESET, msg.c_str());
+    msg += (is_still) ? "" : OV_CONSOLE_TEXT("platform moving too much",
+            "设备运动过大");
+    PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init]: failed static init: %s\n" RESET,
+            YELLOW "【初始化】静态初始化未通过：%s\n" RESET), msg.c_str());
   }
   return false;
 }

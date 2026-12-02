@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
 #include "StaticInitializer.h"
 
 #include "utils/helper.h"
@@ -48,7 +49,8 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
 
   // Return if we don't have enough for two windows
   if (newesttime - oldesttime < params.init_window_time) {
-    PRINT_INFO(YELLOW "[init-s]: unable to select window of IMU readings, not enough readings\n" RESET);
+    PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init-s]: unable to select window of IMU readings, not enough readings\n" RESET,
+            YELLOW "【静态初始化】惯性数据不足，等待积累到完整时间窗。\n" RESET));
     return false;
   }
 
@@ -65,7 +67,8 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
 
   // Return if both of these failed
   if (window_1to0.size() < 2 || window_2to1.size() < 2) {
-    PRINT_INFO(YELLOW "[init-s]: unable to select window of IMU readings, not enough readings\n" RESET);
+    PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init-s]: unable to select window of IMU readings, not enough readings\n" RESET,
+            YELLOW "【静态初始化】惯性数据不足，等待积累到完整时间窗。\n" RESET));
     return false;
   }
 
@@ -99,21 +102,24 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
 
   // If it is below the threshold and we want to wait till we detect a jerk
   if (a_var_1to0 < params.init_imu_thresh && wait_for_jerk) {
-    PRINT_INFO(YELLOW "[init-s]: no IMU excitation, below threshold %.3f < %.3f\n" RESET, a_var_1to0, params.init_imu_thresh);
+    PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init-s]: no IMU excitation, below threshold %.3f < %.3f\n" RESET,
+            YELLOW "【静态初始化】惯性测量变化不足：%.3f < %.3f\n" RESET), a_var_1to0, params.init_imu_thresh);
     return false;
   }
 
   // We should also check that the old state was below the threshold!
   // This is the case when we have started up moving, and thus we need to wait for a period of stationary motion
   if (a_var_2to1 > params.init_imu_thresh && wait_for_jerk) {
-    PRINT_INFO(YELLOW "[init-s]: to much IMU excitation, above threshold %.3f > %.3f\n" RESET, a_var_2to1, params.init_imu_thresh);
+    PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init-s]: to much IMU excitation, above threshold %.3f > %.3f\n" RESET,
+            YELLOW "【静态初始化】惯性测量变化过大：%.3f > %.3f\n" RESET), a_var_2to1, params.init_imu_thresh);
     return false;
   }
 
   // If it is above the threshold and we are not waiting for a jerk
   // Then we are not stationary (i.e. moving) so we should wait till we are
   if ((a_var_1to0 > params.init_imu_thresh || a_var_2to1 > params.init_imu_thresh) && !wait_for_jerk) {
-    PRINT_INFO(YELLOW "[init-s]: to much IMU excitation, above threshold %.3f,%.3f > %.3f\n" RESET, a_var_2to1, a_var_1to0,
+    PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init-s]: to much IMU excitation, above threshold %.3f,%.3f > %.3f\n" RESET,
+            YELLOW "【静态初始化】惯性测量变化过大：%.3f、%.3f，门限 %.3f\n" RESET), a_var_2to1, a_var_1to0,
                params.init_imu_thresh);
     return false;
   }

@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
 #include "VioManager.h"
 
 #include "feat/Feature.h"
@@ -133,15 +134,21 @@ bool VioManager::try_to_initialize(const ov_core::CameraData &message) {
 
       // Else we are good to go, print out our stats
       auto init_rT2 = boost::posix_time::microsec_clock::local_time();
-      PRINT_INFO(GREEN "[init]: successful initialization in %.4f seconds\n" RESET, (init_rT2 - init_rT1).total_microseconds() * 1e-6);
-      PRINT_INFO(GREEN "[init]: orientation = %.4f, %.4f, %.4f, %.4f\n" RESET, state->_imu->quat()(0), state->_imu->quat()(1),
+      PRINT_INFO(OV_CONSOLE_TEXT(GREEN "[init]: successful initialization in %.4f seconds\n" RESET,
+            GREEN "【初始化】定位初始化成功，耗时 %.4f 秒。\n" RESET), (init_rT2 - init_rT1).total_microseconds() * 1e-6);
+      PRINT_INFO(OV_CONSOLE_TEXT(GREEN "[init]: orientation = %.4f, %.4f, %.4f, %.4f\n" RESET,
+            GREEN "【初始化】姿态四元数 = %.4f, %.4f, %.4f, %.4f\n" RESET), state->_imu->quat()(0), state->_imu->quat()(1),
                  state->_imu->quat()(2), state->_imu->quat()(3));
-      PRINT_INFO(GREEN "[init]: bias gyro = %.4f, %.4f, %.4f\n" RESET, state->_imu->bias_g()(0), state->_imu->bias_g()(1),
+      PRINT_INFO(OV_CONSOLE_TEXT(GREEN "[init]: bias gyro = %.4f, %.4f, %.4f\n" RESET,
+            GREEN "【初始化】陀螺仪零偏（弧度/秒）= %.4f, %.4f, %.4f\n" RESET), state->_imu->bias_g()(0), state->_imu->bias_g()(1),
                  state->_imu->bias_g()(2));
-      PRINT_INFO(GREEN "[init]: velocity = %.4f, %.4f, %.4f\n" RESET, state->_imu->vel()(0), state->_imu->vel()(1), state->_imu->vel()(2));
-      PRINT_INFO(GREEN "[init]: bias accel = %.4f, %.4f, %.4f\n" RESET, state->_imu->bias_a()(0), state->_imu->bias_a()(1),
+      PRINT_INFO(OV_CONSOLE_TEXT(GREEN "[init]: velocity = %.4f, %.4f, %.4f\n" RESET,
+            GREEN "【初始化】速度（米/秒）= %.4f, %.4f, %.4f\n" RESET), state->_imu->vel()(0), state->_imu->vel()(1), state->_imu->vel()(2));
+      PRINT_INFO(OV_CONSOLE_TEXT(GREEN "[init]: bias accel = %.4f, %.4f, %.4f\n" RESET,
+            GREEN "【初始化】加速度计零偏（米/秒²）= %.4f, %.4f, %.4f\n" RESET), state->_imu->bias_a()(0), state->_imu->bias_a()(1),
                  state->_imu->bias_a()(2));
-      PRINT_INFO(GREEN "[init]: position = %.4f, %.4f, %.4f\n" RESET, state->_imu->pos()(0), state->_imu->pos()(1), state->_imu->pos()(2));
+      PRINT_INFO(OV_CONSOLE_TEXT(GREEN "[init]: position = %.4f, %.4f, %.4f\n" RESET,
+            GREEN "【初始化】位置（米）= %.4f, %.4f, %.4f\n" RESET), state->_imu->pos()(0), state->_imu->pos()(1), state->_imu->pos()(2));
 
       // Remove any camera times that are order then the initialized time
       // This can happen if the initialization has taken a while to perform
@@ -167,7 +174,8 @@ bool VioManager::try_to_initialize(const ov_core::CameraData &message) {
 
     } else {
       auto init_rT2 = boost::posix_time::microsec_clock::local_time();
-      PRINT_DEBUG(YELLOW "[init]: failed initialization in %.4f seconds\n" RESET, (init_rT2 - init_rT1).total_microseconds() * 1e-6);
+      PRINT_DEBUG(OV_CONSOLE_TEXT(YELLOW "[init]: failed initialization in %.4f seconds\n" RESET,
+            YELLOW "【初始化】本次初始化未成功，耗时 %.4f 秒。\n" RESET), (init_rT2 - init_rT1).total_microseconds() * 1e-6);
       thread_init_success = false;
       std::lock_guard<std::mutex> lck(camera_queue_init_mtx);
       camera_queue_init.clear();

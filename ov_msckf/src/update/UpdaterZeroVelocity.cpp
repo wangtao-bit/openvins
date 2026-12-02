@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
 #include "UpdaterZeroVelocity.h"
 
 #include "UpdaterHelper.h"
@@ -101,7 +102,8 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
 
   // Check that we have at least one measurement to propagate with
   if (imu_recent.size() < 2) {
-    PRINT_WARNING(RED "[ZUPT]: There are no IMU data to check for zero velocity with!!\n" RESET);
+    PRINT_WARNING(OV_CONSOLE_TEXT(RED "[ZUPT]: There are no IMU data to check for zero velocity with!!\n" RESET,
+            RED "【零速更新】无惯性数据，无法判断是否静止。\n" RESET));
     last_zupt_state_timestamp = 0.0;
     return false;
   }
@@ -212,7 +214,8 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
   } else {
     boost::math::chi_squared chi_squared_dist(res.rows());
     chi2_check = boost::math::quantile(chi_squared_dist, 0.95);
-    PRINT_WARNING(YELLOW "[ZUPT]: chi2_check over the residual limit - %d\n" RESET, (int)res.rows());
+    PRINT_WARNING(OV_CONSOLE_TEXT(YELLOW "[ZUPT]: chi2_check over the residual limit - %d\n" RESET,
+            YELLOW "【零速更新】残差维数超出卡方查表范围：%d\n" RESET), (int)res.rows());
   }
 
   // Check if the image disparity
@@ -230,9 +233,11 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
     // Check if this disparity is enough to be classified as moving
     disparity_passed = (disp_avg < _zupt_max_disparity && num_features > 20);
     if (disparity_passed) {
-      PRINT_INFO(CYAN "[ZUPT]: passed disparity (%.3f < %.3f, %d features)\n" RESET, disp_avg, _zupt_max_disparity, (int)num_features);
+      PRINT_INFO(OV_CONSOLE_TEXT(CYAN "[ZUPT]: passed disparity (%.3f < %.3f, %d features)\n" RESET,
+            CYAN "【零速更新】图像位移检验通过：%.3f < %.3f 像素，特征点 %d 个\n" RESET), disp_avg, _zupt_max_disparity, (int)num_features);
     } else {
-      PRINT_DEBUG(YELLOW "[ZUPT]: failed disparity (%.3f > %.3f, %d features)\n" RESET, disp_avg, _zupt_max_disparity, (int)num_features);
+      PRINT_DEBUG(OV_CONSOLE_TEXT(YELLOW "[ZUPT]: failed disparity (%.3f > %.3f, %d features)\n" RESET,
+            YELLOW "【零速更新】图像位移检验未通过：平均位移 %.3f 像素，门限 %.3f 像素，特征点 %d 个\n" RESET), disp_avg, _zupt_max_disparity, (int)num_features);
     }
   }
 
@@ -241,11 +246,13 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
   if (!disparity_passed && (chi2 > _options.chi2_multipler * chi2_check || state->_imu->vel().norm() > _zupt_max_velocity)) {
     last_zupt_state_timestamp = 0.0;
     last_zupt_count = 0;
-    PRINT_DEBUG(YELLOW "[ZUPT]: rejected |v_IinG| = %.3f (chi2 %.3f > %.3f)\n" RESET, state->_imu->vel().norm(), chi2,
+    PRINT_DEBUG(OV_CONSOLE_TEXT(YELLOW "[ZUPT]: rejected |v_IinG| = %.3f (chi2 %.3f > %.3f)\n" RESET,
+            YELLOW "【零速更新】未接受静止判断：估计速度=%.3f 米/秒，卡方值=%.3f，门限=%.3f\n" RESET), state->_imu->vel().norm(), chi2,
                 _options.chi2_multipler * chi2_check);
     return false;
   }
-  PRINT_INFO(CYAN "[ZUPT]: accepted |v_IinG| = %.3f (chi2 %.3f < %.3f)\n" RESET, state->_imu->vel().norm(), chi2,
+  PRINT_INFO(OV_CONSOLE_TEXT(CYAN "[ZUPT]: accepted |v_IinG| = %.3f (chi2 %.3f < %.3f)\n" RESET,
+            CYAN "【零速更新】接受静止判断：估计速度=%.3f 米/秒，卡方值=%.3f，门限=%.3f\n" RESET), state->_imu->vel().norm(), chi2,
              _options.chi2_multipler * chi2_check);
 
   // Do our update, only do this update if we have previously detected

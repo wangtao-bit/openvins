@@ -22,6 +22,7 @@
 #ifndef OPENCV_YAML_PARSER_H
 #define OPENCV_YAML_PARSER_H
 
+#include "utils/ConsoleLanguage.h"
 #include <Eigen/Eigen>
 #include <boost/filesystem.hpp>
 #include <memory>
@@ -490,10 +491,12 @@ private:
     // See if we need to flip the node name
     std::string node_name_local = node_name;
     if (node_name == "T_cam_imu" && !node_found(file_node, node_name)) {
-      PRINT_INFO("parameter T_cam_imu not found, trying T_imu_cam instead (will return T_cam_imu still)!\n");
+      PRINT_INFO(OV_CONSOLE_TEXT("parameter T_cam_imu not found, trying T_imu_cam instead (will return T_cam_imu still)!\n",
+            "【标定】未配置 T_cam_imu，改用 T_imu_cam 的逆变换。\n"));
       node_name_local = "T_imu_cam";
     } else if (node_name == "T_imu_cam" && !node_found(file_node, node_name)) {
-      PRINT_INFO("parameter T_imu_cam not found, trying T_cam_imu instead (will return T_imu_cam still)!\n");
+      PRINT_INFO(OV_CONSOLE_TEXT("parameter T_imu_cam not found, trying T_cam_imu instead (will return T_imu_cam still)!\n",
+            "【标定】未配置 T_imu_cam，改用 T_cam_imu 的逆变换。\n"));
       node_name_local = "T_cam_imu";
     }
 
