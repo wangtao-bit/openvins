@@ -22,13 +22,14 @@
 #include "FeatureInitializer.h"
 
 #include "Feature.h"
+#include <limits>
 #include "utils/print.h"
 #include "utils/quat_ops.h"
 
 using namespace ov_core;
 
 bool FeatureInitializer::single_triangulation(std::shared_ptr<Feature> feat,
-                                              std::unordered_map<size_t, std::unordered_map<double, ClonePose>> &clonesCAM) {
+                                              std::unordered_map<size_t, std::unordered_map<double, ClonePose>> &clonesCAM, bool *bad_condition, double *max_anchor_angle_deg) {
 
   // Total number of measurements
   // Also set the first measurement to be the anchor frame
@@ -54,6 +55,14 @@ bool FeatureInitializer::single_triangulation(std::shared_ptr<Feature> feat,
   const Eigen::Matrix<double, 3, 3> &R_GtoA = anchorclone.Rot();
   const Eigen::Matrix<double, 3, 1> &p_AinG = anchorclone.pos();
 
+  // Compare OBSERVED bearings in the same orientation (includes the stereo baseline).
+  // Track the smallest cosine; only one acos per triangulation, diagnostic mode only.
+  Eigen::Vector3d anchor_ray;
+  double min_cos = 1.;
+  if (max_anchor_angle_deg) {
+    const auto &uv = feat->uvs_norm.at(anchor_most_meas).back();
+    anchor_ray = Eigen::Vector3d(uv(0), uv(1), 1.).normalized();
+  }
   // Loop through each camera for this feature
   for (auto const &pair : feat->timestamps) {
 
@@ -75,6 +84,11 @@ bool FeatureInitializer::single_triangulation(std::shared_ptr<Feature> feat,
       b_i << feat->uvs_norm.at(pair.first).at(m)(0), feat->uvs_norm.at(pair.first).at(m)(1), 1;
       b_i = R_AtoCi.transpose() * b_i;
       b_i = b_i / b_i.norm();
+      if (max_anchor_angle_deg) {
+        const double cosine = anchor_ray.dot(b_i);
+        if (!std::isfinite(cosine)) min_cos = std::numeric_limits<double>::quiet_NaN();
+        else min_cos = std::min(min_cos, cosine);
+      }
       Eigen::Matrix3d Bperp = skew_x(b_i);
 
       // Append to our linear system
@@ -100,6 +114,9 @@ bool FeatureInitializer::single_triangulation(std::shared_ptr<Feature> feat,
 
   // If we have a bad condition number, or it is too close
   // Then set the flag for bad (i.e. set z-axis to nan)
+  if (max_anchor_angle_deg)
+    *max_anchor_angle_deg = std::isfinite(min_cos) ? std::acos(std::max(-1., std::min(1., min_cos))) * 180.0 / M_PI : min_cos;
+  if (bad_condition) *bad_condition = std::abs(condA) > _options.max_cond_number;
   if (std::abs(condA) > _options.max_cond_number || p_f(2, 0) < _options.min_dist || p_f(2, 0) > _options.max_dist ||
       std::isnan(p_f.norm())) {
     return false;

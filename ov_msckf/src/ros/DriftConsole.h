@@ -30,6 +30,22 @@ inline std::string drift_summary(const DriftTrace &t, const ov_core::FramePerfor
   if (t.disp_n >= 0) o << std::setprecision(2) << "（图像位移=" << t.disp << '/' << t.disp_limit << " 像素，共同观测=" << t.disp_n << "）";
   if (!std::isnan(t.chi)) o << std::setprecision(3) << " 判定速度/门限=" << t.speed << '/' << t.speed_limit << " 米/秒，卡方/门限=" << t.chi << '/' << t.chi_limit;
   o << "；实际更新点/候选：短轨迹=" << t.ms_used << '/' << int(r.msckf_candidates) << "，地标=" << t.slam_used << '/' << t.slam_input << "，新建地标=" << t.new_used;
+  auto count = [](int x) { return x < 0 ? std::string("未执行") : std::to_string(x); };
+  const auto &f = t.stereo;
+  o << "；【视觉约束】光流成功(左/右)=" << count(f.left.lk) << '/' << count(f.right.lk)
+    << "，几何内点(左/右)=" << count(f.left.ransac) << '/' << count(f.right.ransac)
+    << "，活跃/结束轨迹=" << count(f.active) << '/' << count(f.terminated)
+    << "，覆盖格(左/右，各16格)=" << count(f.left.cells) << '/' << count(f.right.cells);
+  if (!std::isnan(t.snap[DriftTrace::Msckf].stamp)) {
+    o << "；短轨迹候选=" << int(r.msckf_candidates) << "，观测不足=" << int(r.msckf_short)
+      << "，三角化成功/失败=" << t.triangulated << '/' << int(r.msckf_triangulation_reject)
+      << "（其中条件数超限=" << t.ill_conditioned << "），细化失败=" << int(r.msckf_refinement_reject)
+      << "，重投影误差≤2像素(仅诊断，通过/检查)=" << t.reproj_passed << '/' << t.reproj_tested
+      << "，卡方拒绝=" << int(r.msckf_gate_reject) << "，实际更新点=" << t.ms_used << "，滤波观测维度=" << t.update_dim;
+    if (t.angle_count) o << "，去旋转后视差角(各轨迹相对锚点最大角的均值)=" << std::setprecision(3) << t.mean_anchor_angle() << "度";
+  } else {
+    o << "；本帧未执行短轨迹更新流程";
+  }
   return o.str();
 }
 } // namespace ov_msckf

@@ -331,11 +331,17 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   if (ordered_pipeline) last_ordered_stereo_time = message.timestamp;
   // The normal replenishment pass uses the previous pyramid; cold start uses the current one.
   auto *profile = FramePerformance::current();
+  auto *trace = StereoTrackTrace::current();
   std::unordered_set<size_t> previous;
   if (profile) {
     for (const auto id : {cam_id_left, cam_id_right}) previous.insert(ids_last[id].begin(), ids_last[id].end());
     profile->previous_features = previous.size();
     profile->lost_features = previous.size(); // also correct for the tracking reset path
+  }
+  if (trace && profile) {
+    // Empty/reset path: all previous IDs have ended and both images are empty of retained tracks.
+    trace->active = trace->left.cells = trace->right.cells = 0;
+    trace->terminated = static_cast<int>(previous.size());
   }
   auto count_survivors = [&](const std::vector<size_t> &left, const std::vector<size_t> &right) {
     if (!profile) return;
@@ -347,6 +353,10 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
       else ++profile->newly_added_features;
     }
     profile->lost_features = previous.size() - profile->tracked_features;
+    if (trace) {
+      trace->active = static_cast<int>(active.size());
+      trace->terminated = static_cast<int>(profile->lost_features);
+    }
   };
 
   // If we didn't have any successful tracks last time, just extract this time
@@ -358,6 +368,10 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     perform_detection_stereo(imgpyr_left, imgpyr_right, mask_left, mask_right, good_left, good_right,
                              good_ids_left, good_ids_right);
     count_survivors(good_ids_left, good_ids_right);
+    if (trace) {
+      trace->left.coverage(good_left, img_left.cols, img_left.rows);
+      trace->right.coverage(good_right, img_right.cols, img_right.rows);
+    }
     // Save the current image and pyramid
     std::lock_guard<std::mutex> lckv(mtx_last_vars);
     img_last[cam_id_left] = img_left;
@@ -471,7 +485,8 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
                                      rotations.empty() ? nullptr : &rotations[is_left ? msg_id_left : msg_id_right],
                                      profile ? (is_left ? &profile->left_rotation_verified : &profile->right_rotation_verified) : nullptr,
                                      profile ? (is_left ? &profile->left_flow_ms : &profile->right_flow_ms) : nullptr,
-                                     profile ? (is_left ? &profile->left_geometry_ms : &profile->right_geometry_ms) : nullptr, persistently_weak);
+                                     profile ? (is_left ? &profile->left_geometry_ms : &profile->right_geometry_ms) : nullptr, persistently_weak,
+                                     trace ? (is_left ? &trace->left : &trace->right) : nullptr);
                   }
   };
   if (ordered_pipeline) {
@@ -623,6 +638,10 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     ids_last[cam_id_right] = good_ids_right;
   }
   count_survivors(good_ids_left, good_ids_right);
+  if (trace) {
+    trace->left.coverage(good_left, img_left.cols, img_left.rows);
+    trace->right.coverage(good_right, img_right.cols, img_right.rows);
+  }
   merge.stop();
   if (profile) { profile->tracked_left = good_left.size(); profile->tracked_right = good_right.size(); }
   if (ahead && (!good_left.empty() || !good_right.empty())) {
@@ -1107,7 +1126,8 @@ void StereoDetector::run(const std::vector<cv::Mat> &img0pyr, const std::vector<
 
 void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &kpts0,
                                 std::vector<cv::KeyPoint> &kpts1, size_t id0, size_t id1, std::vector<uchar> &mask_out, bool filter_failed_lk,
-                                const Eigen::Matrix3d *rotation, double *rotation_gate, double *lane_flow_ms, double *lane_geometry_ms, bool persistently_weak) {
+                                const Eigen::Matrix3d *rotation, double *rotation_gate, double *lane_flow_ms, double *lane_geometry_ms, bool persistently_weak,
+                                StereoTrackTrace::Eye *trace) {
 
   // We must have equal vectors
   assert(kpts0.size() == kpts1.size());
@@ -1144,6 +1164,7 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, cv::noArray(), window, levels, term_crit,
                            cv::OPTFLOW_USE_INITIAL_FLOW);
 
+  if (trace) trace->lk = static_cast<int>(std::count_if(mask_klt.begin(), mask_klt.end(), [](uchar x) { return x != 0; }));
   if (lane_flow_ms) *lane_flow_ms = FramePerformance::ms(flow_start, std::chrono::steady_clock::now());
   // Bootstrap uses the original RANSAC sample population. Never accept an LK failure as a track.
   std::vector<size_t> valid_indices;
@@ -1199,9 +1220,11 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
       const int iterations = has_rotation && (persistently_weak || many_lk_failures) ? 128 : 1000;
       const cv::Mat model = cv::findFundamentalMat(pts0_n, pts1_n, method, threshold, 0.999, iterations, mask_rsc);
       if (lane_geometry_ms) *lane_geometry_ms = FramePerformance::ms(geometry_start, std::chrono::steady_clock::now());
+      if (trace) trace->ransac = 0; // A fit was attempted; missing model is not a bypass.
       if (!model.empty() && mask_rsc.size() == valid_indices.size()) {
         for (size_t j = 0; j < valid_indices.size(); ++j)
           mask_out[offset + valid_indices[j]] = mask_klt[valid_indices[j]] && mask_rsc[j];
+        if (trace) trace->ransac = static_cast<int>(std::count_if(mask_out.begin() + offset, mask_out.end(), [](uchar x) { return x != 0; }));
       }
     }
   }

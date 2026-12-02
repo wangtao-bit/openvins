@@ -23,6 +23,7 @@
 #define OV_CORE_TRACK_KLT_H
 
 #include "TrackBase.h"
+#include "StereoTrackTrace.h"
 
 namespace ov_core {
 
@@ -148,7 +149,8 @@ protected:
   void perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &pts0,
                         std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out, bool filter_failed_lk,
                         const Eigen::Matrix3d *rotation = nullptr, double *rotation_gate = nullptr,
-                        double *lane_flow_ms = nullptr, double *lane_geometry_ms = nullptr, bool persistently_weak = false);
+                        double *lane_flow_ms = nullptr, double *lane_geometry_ms = nullptr, bool persistently_weak = false,
+                        StereoTrackTrace::Eye *trace = nullptr);
 
   // Parameters for our FAST grid detector
   int threshold;

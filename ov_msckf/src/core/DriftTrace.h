@@ -1,6 +1,7 @@
 #ifndef OV_MSCKF_DRIFT_TRACE_H
 #define OV_MSCKF_DRIFT_TRACE_H
 
+#include "track/StereoTrackTrace.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -32,11 +33,27 @@ struct DriftTrace {
       if (id < 0 || chi2 / limit > ratio) { id = feature; ratio = chi2 / limit; }
     }
   } ms_gate, slam_gate;
+  ov_core::StereoTrackTrace stereo;
+  int triangulated = 0, ill_conditioned = 0, reproj_tested = 0, reproj_passed = 0, update_dim = 0;
+  int angle_count = 0;
+  double angle_sum = 0;
+  double mean_anchor_angle() const { return angle_count ? angle_sum / angle_count : na; }
+  // Pixel reprojection RMS per 2D observation, before nullspace projection.
+  // Diagnostic only: this is not the estimator's innovation gate.
+  void reprojection(double squared_pixel_error, int components) {
+    if (components < 2) return;
+    ++reproj_tested;
+    if (squared_pixel_error <= 4.0 * (components / 2)) ++reproj_passed;
+  }
   static DriftTrace *&current() { static thread_local DriftTrace *trace = nullptr; return trace; }
   struct Scope {
     DriftTrace *previous;
-    explicit Scope(DriftTrace *trace) : previous(current()) { current() = trace; }
-    ~Scope() { current() = previous; }
+    ov_core::StereoTrackTrace *previous_stereo;
+    explicit Scope(DriftTrace *trace) : previous(current()), previous_stereo(ov_core::StereoTrackTrace::current()) {
+      current() = trace;
+      ov_core::StereoTrackTrace::current() = trace ? &trace->stereo : nullptr;
+    }
+    ~Scope() { current() = previous; ov_core::StereoTrackTrace::current() = previous_stereo; }
   };
   template<class StatePtr> void capture(Step step, const StatePtr &s) {
     auto &x = snap[step];
@@ -62,7 +79,9 @@ struct DriftTrace {
     o << "frame,cam_s,pose_stamp_ns,route,zupt,chi2,chi2_limit,gate_speed_mps,speed_limit_mps,disparity_px,disparity_limit_px,disparity_n,disparity_pass,msckf_used,slam_candidates,slam_used,landmarks_added,prop_max_gap_ms,prop_max_gyro_radps,prop_max_accel_mps2,ms_pass_peak_id,ms_pass_peak_chi2_ratio,slam_pass_peak_id,slam_pass_peak_chi2_ratio";
     for (auto name : {"start","zupt","prop","msckf","slam","new_landmarks","end"})
       for (auto field : {"state_s","px_m","py_m","pz_m","vx_mps","vy_mps","vz_mps"}) o << ',' << name << '_' << field;
-    o << ",end_qx,end_qy,end_qz,end_qw,end_bgx_radps,end_bgy_radps,end_bgz_radps,end_bax_mps2,end_bay_mps2,end_baz_mps2\n";
+    o << ",end_qx,end_qy,end_qz,end_qw,end_bgx_radps,end_bgy_radps,end_bgz_radps,end_bax_mps2,end_bay_mps2,end_baz_mps2";
+    o << ",tracked_count_left,tracked_count_right,geometric_inliers_left,geometric_inliers_right,active_tracks,terminated_tracks"
+         ",occupied_cells_left,occupied_cells_right,triangulated_count,triangulation_bad_condition,reprojection_tested,reprojection_passed,msckf_update_count,update_dimension,anchor_angle_n,mean_max_anchor_angle_deg\n";
   }
   void write(std::ostream &o, size_t frame, double cam, long long pose_ns) const {
     o << frame << ',' << cam << ',' << pose_ns << ',' << route << ',' << zero << ',' << chi << ',' << chi_limit << ',' << speed << ',' << speed_limit
@@ -72,7 +91,9 @@ struct DriftTrace {
     for (auto x : q) o << ',' << x;
     for (auto x : bg) o << ',' << x;
     for (auto x : ba) o << ',' << x;
-    o << '\n';
+    o << ',' << stereo.left.lk << ',' << stereo.right.lk << ',' << stereo.left.ransac << ',' << stereo.right.ransac
+      << ',' << stereo.active << ',' << stereo.terminated << ',' << stereo.left.cells << ',' << stereo.right.cells
+      << ',' << triangulated << ',' << ill_conditioned << ',' << reproj_tested << ',' << reproj_passed << ',' << ms_used << ',' << update_dim << ',' << angle_count << ',' << mean_anchor_angle() << '\n';
   }
 };
 } // namespace ov_msckf

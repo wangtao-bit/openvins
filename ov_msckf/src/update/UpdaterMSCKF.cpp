@@ -130,12 +130,19 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   while (it1 != feature_vec.end()) {
 
     // Triangulate the feature and remove if it fails
+    auto *trace = DriftTrace::current();
     bool success_tri = true;
     if (initializer_feat->config().triangulate_1d) {
       success_tri = initializer_feat->single_triangulation_1d(*it1, clones_cam);
     } else {
-      success_tri = initializer_feat->single_triangulation(*it1, clones_cam);
+      bool bad_condition = false;
+      double angle_deg = 0;
+      success_tri = initializer_feat->single_triangulation(*it1, clones_cam, trace ? &bad_condition : nullptr, trace ? &angle_deg : nullptr);
+      if (trace && std::isfinite(angle_deg)) { trace->angle_sum += angle_deg; ++trace->angle_count; }
+      if (trace && bad_condition) ++trace->ill_conditioned;
     }
+
+    if (trace && success_tri) ++trace->triangulated;
 
     // Refinement requires the depth seed written by successful triangulation.
     bool success_refine = true;
@@ -218,6 +225,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     // Get the Jacobian for this feature
     ov_core::FrameTimer jac(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_jacobian_ms);
     UpdaterHelper::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
+
+    if (auto *t = DriftTrace::current()) t->reprojection(res.squaredNorm(), res.rows());
 
     // Nullspace project
     jac.stop();
@@ -311,7 +320,10 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   // 6. With all good features update the state
   ov_core::FrameTimer ekf(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_update_ms);
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
-  if (auto *t = DriftTrace::current()) t->ms_used += feature_vec.size();
+  if (auto *t = DriftTrace::current()) {
+    t->ms_used += feature_vec.size();
+    t->update_dim += res_big.rows();
+  }
   ekf.stop();
   rT5 = boost::posix_time::microsec_clock::local_time();
 
