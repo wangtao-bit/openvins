@@ -19,7 +19,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
 #include "print.h"
+#include "FramePerformance.h"
+#include "FrameConsole.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -55,25 +58,26 @@ void Printer::setPrintLevel(const std::string &level) {
 
 void Printer::setPrintLevel(PrintLevel level) {
   Printer::current_print_level = level;
-  std::cout << "Setting printing level to: ";
+  std::cout << OV_CONSOLE_TEXT("Setting printing level to: ",
+            "日志级别：");
   switch (current_print_level) {
   case PrintLevel::ALL:
-    std::cout << "ALL";
+    std::cout << OV_CONSOLE_TEXT("ALL", "全部");
     break;
   case PrintLevel::DEBUG:
-    std::cout << "DEBUG";
+    std::cout << OV_CONSOLE_TEXT("DEBUG", "调试");
     break;
   case PrintLevel::INFO:
-    std::cout << "INFO";
+    std::cout << OV_CONSOLE_TEXT("INFO", "常规信息");
     break;
   case PrintLevel::WARNING:
-    std::cout << "WARNING";
+    std::cout << OV_CONSOLE_TEXT("WARNING", "警告");
     break;
   case PrintLevel::ERROR:
-    std::cout << "ERROR";
+    std::cout << OV_CONSOLE_TEXT("ERROR", "错误");
     break;
   case PrintLevel::SILENT:
-    std::cout << "SILENT";
+    std::cout << OV_CONSOLE_TEXT("SILENT", "静默");
     break;
   default:
     std::cout << std::endl;
@@ -89,6 +93,8 @@ void Printer::debugPrint(PrintLevel level, const char location[], const char lin
   if (static_cast<int>(level) < static_cast<int>(Printer::current_print_level)) {
     return;
   }
+
+  FrameTimer logging(FramePerformance::current(), &FramePerformance::log_ms);
 
 #ifdef __ANDROID__
   // Use Android logging on Android
@@ -135,6 +141,22 @@ void Printer::debugPrint(PrintLevel level, const char location[], const char lin
   // Log to Android logcat
   __android_log_print(log_priority, LOG_TAG, "%s%s", location_str, formatted_msg);
 #else
+  // Do not let routine estimator output wait for a terminal/pipe/SSH reader.
+  // Fatal/error output remains synchronous (some callers exit immediately).
+  auto *capture = FrameConsole::current();
+  if (capture && level < PrintLevel::ERROR) {
+    char prefix[96] = {};
+    if (Printer::current_print_level <= PrintLevel::DEBUG) {
+      const std::string path(location);
+      const auto name = path.substr(path.find_last_of("/\\") + 1);
+      std::snprintf(prefix, sizeof(prefix), "%s:%s ", name.c_str() + (name.size() > MAX_FILE_PATH_LEGTH ? name.size() - MAX_FILE_PATH_LEGTH : 0), line);
+    }
+    va_list args;
+    va_start(args, format);
+    capture->append(prefix, format, args);
+    va_end(args);
+    return;
+  }
   // Use standard printf on non-Android platforms
   // Print the location info first for our debug output
   // Truncate the filename to the max size for the filepath
