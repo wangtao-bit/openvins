@@ -2,9 +2,36 @@
 # Installed next to env.bash in the release root. Direct invocation runs in foreground.
 set -eo pipefail
 r=$(cd -- "$(dirname -- "$0")" && pwd)
+case "$#:${1:-}" in
+  0:|1:--diagnose|1:--diagnose-drift) ;;
+  *) echo "用法: $0 [--diagnose | --diagnose-drift]" >&2; exit 2 ;;
+esac
 if systemctl --user is-active --quiet x5-openvins.service; then echo '正在运行旧版 x5-openvins.service；请先停旧版。' >&2; exit 1; fi
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/openvins-x5-rt-${UID}.lock"
 flock -n 9 || { echo '实时节点已运行，请勿重复启动。' >&2; exit 1; }
 source "$r/env.bash"
 export ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 OPENBLAS_NUM_THREADS=1 LD_LIBRARY_PATH="$r/lib:${LD_LIBRARY_PATH:-}"
-exec "$r/bin/run_subscribe_msckf" "$r/config/x5_fc_rt/estimator_config.yaml" --ros-args -r __ns:=/ov_msckf -p use_px4_imu:=true -p ordered_stereo:=true
+exe="$r/bin/run_subscribe_msckf"
+config="$r/config/x5_fc_rt/estimator_config.yaml"
+# All live launches use the same production estimator and per-frame drift logs.
+# --diagnose additionally keeps a bounded raw queue-fault window; --diagnose-drift
+# remains an alias for old operator scripts. Neither selects a different executable.
+parent="$HOME/openvins-bags"
+mkdir -p "$parent"
+out=$(mktemp -d "$parent/ov-shake-XXXXXX")
+export OV_DRIFT_TRACE=1 OV_CONSOLE_LANG=zh
+profile_args=(-p "frame_profile_path:=$out/frames.csv")
+if [[ ${1:-} == --diagnose ]]; then
+  # 96 stereo pairs of 1280x640 mono8 occupy 150 MiB.
+  if (( $(df -Pk "$parent" | awk 'END {print $4}') < 200000 || $(awk '/MemAvailable:/ {print $2}' /proc/meminfo) < 400000 )); then
+    echo '当前 RAM 或磁盘空间不足，不缓存原始图像；继续记录逐帧日志。' >&2
+  else
+    profile_args+=(-p "incident_dir:=$out")
+  fi
+fi
+sha256sum "$exe" "$r"/config/x5_fc_rt/*.yaml > "$out/build.sha256"
+printf '本次定位日志：%s\n中文摘要：%s\n逐帧漂移数据：%s\n' "$out" "$out/frames.csv.drift.log" "$out/frames.csv.drift.csv"
+# Use the same stream for ROS and estimator messages, including when redirected.
+export RCUTILS_LOGGING_USE_STDOUT="${RCUTILS_LOGGING_USE_STDOUT:-1}"
+printf 'OpenVINS 程序指纹=%s  配置文件=%s\n' "$(sha256sum "$exe" | cut -c1-12)" "$config"
+exec "$exe" "$config" --ros-args -r __ns:=/ov_msckf -p use_px4_imu:=true -p ordered_stereo:=true "${profile_args[@]}"
