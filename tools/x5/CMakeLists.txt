@@ -41,3 +41,10 @@ endif()
 set_source_files_properties("${repo}/ov_msckf/src/ros/ROS2Visualizer.cpp" PROPERTIES
   COMPILE_DEFINITIONS OV_HAVE_PX4_MSGS INCLUDE_DIRECTORIES "${px4}/include")
 target_link_libraries(run_subscribe_msckf PRIVATE "${px4}/lib/libpx4_msgs__rosidl_typesupport_cpp.so")
+
+# Optional diagnostic producer, never installed in the estimator release.
+add_executable(x5_replay_camera EXCLUDE_FROM_ALL profile/replay-camera.cpp)
+set_target_properties(x5_replay_camera PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(x5_replay_camera SYSTEM PRIVATE $<TARGET_PROPERTY:run_subscribe_msckf,INCLUDE_DIRECTORIES>)
+target_link_directories(x5_replay_camera PRIVATE "${ros}/lib")
+target_link_libraries(x5_replay_camera PRIVATE rclcpp rcl rcutils rmw tracetools rcpputils rosidl_typesupport_cpp rosidl_runtime_c sensor_msgs__rosidl_typesupport_cpp opencv_imgcodecs opencv_imgproc opencv_core)
