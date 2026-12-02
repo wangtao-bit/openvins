@@ -19,7 +19,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
 #include "ROS2Visualizer.h"
+#include <iomanip>
+#include "track/TrackKLT.h"
 
 #ifdef OV_HAVE_PX4_MSGS
 #include <px4_msgs/msg/sensor_combined.hpp>
@@ -33,6 +36,7 @@
 #include "state/StateHelper.h"
 #include "utils/dataset_reader.h"
 #include "utils/print.h"
+#include "utils/FrameConsole.h"
 #include "utils/sensor_data.h"
 
 using namespace ov_core;
@@ -169,29 +173,42 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
   // We need a valid parser
   assert(parser != nullptr);
 
+  _node->get_parameter_or("ordered_stereo", ordered, false);
+  if (ordered) _node->get_parameter_or("incident_dir", incident_dir, std::string{});
   bool use_px4_imu = false;
   _node->get_parameter_or("use_px4_imu", use_px4_imu, false);
   if (use_px4_imu) {
 #ifdef OV_HAVE_PX4_MSGS
     using SensorCombined = px4_msgs::msg::SensorCombined;
+    rclcpp::SubscriptionOptions options;
+    if (ordered) {
+      imu_rx_group = _node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      options.callback_group = imu_rx_group;
+    }
     sub_imu = _node->create_subscription<SensorCombined>(
         "/fmu/out/sensor_combined", rclcpp::SensorDataQoS().keep_last(128), [this](SensorCombined::ConstSharedPtr msg) {
+          const auto start = profile_enabled ? Perf::Clock::now() : Perf::Time{};
           if (msg->timestamp == 0 || msg->accelerometer_timestamp_relative == SensorCombined::RELATIVE_TIMESTAMP_INVALID) {
-            RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000, "Skipping PX4 IMU sample with invalid timestamp");
+            RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000, OV_CONSOLE_TEXT("Skipping PX4 IMU sample with invalid timestamp",
+            "已跳过时间戳无效的 PX4 惯性数据。"));
+            if (profile_enabled) finish_imu_callback(start);
             return;
           }
           // OpenVINS takes one stamp for the pair. The X5 feed has coincident gyro and accel measurements.
           if (msg->accelerometer_timestamp_relative != 0) {
             RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000,
-                                 "PX4 accel offset %d us; using gyro timestamp for the pair", msg->accelerometer_timestamp_relative);
+                                 OV_CONSOLE_TEXT("PX4 accel offset %d us; using gyro timestamp for the pair",
+            "PX4 加速度计时间偏移 %d 微秒，本组测量使用陀螺仪时间戳。"), msg->accelerometer_timestamp_relative);
           }
           ov_core::ImuData sample;
           sample.timestamp = static_cast<double>(msg->timestamp) * 1e-6;
           sample.wm = Eigen::Map<const Eigen::Vector3f>(msg->gyro_rad.data()).cast<double>();
           sample.am = Eigen::Map<const Eigen::Vector3f>(msg->accelerometer_m_s2.data()).cast<double>();
           process_inertial(sample);
-          RCLCPP_INFO_ONCE(_node->get_logger(), "Received first PX4 IMU sample at %.6f s (FRD)", sample.timestamp);
-        });
+          RCLCPP_INFO_ONCE(_node->get_logger(), OV_CONSOLE_TEXT("Received first PX4 IMU sample at %.6f s (FRD)",
+            "已收到首条 PX4 惯性数据，时间 %.6f 秒（前、右、下坐标系）。"), sample.timestamp);
+          if (profile_enabled) finish_imu_callback(start);
+        }, options);
 #else
     throw std::runtime_error("use_px4_imu requires OpenVINS built with px4_msgs");
 #endif
@@ -203,11 +220,33 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     sub_imu = _node->create_subscription<sensor_msgs::msg::Imu>(topic_imu, rclcpp::SensorDataQoS(),
                                                                 std::bind(&ROS2Visualizer::callback_inertial, this, std::placeholders::_1));
   }
-  PRINT_INFO("subscribing to IMU: %s\n", sub_imu->get_topic_name());
+  PRINT_INFO(OV_CONSOLE_TEXT("subscribing to IMU: %s\n",
+            "已订阅惯性数据：%s\n"), sub_imu->get_topic_name());
 
-  _node->get_parameter_or("ordered_stereo", ordered, false);
   if (ordered) {
-    fixed_offset = _app->get_params().calib_camimu_dt;
+    coverage_offset = _app->get_params().calib_camimu_dt;
+    std::string filename;
+    _node->get_parameter_or("frame_profile_path", filename, std::string());
+    if (!filename.empty()) {
+      performance_file.open(filename);
+      if (!performance_file) throw std::runtime_error("cannot open frame profile: " + filename);
+      stage_file.open(filename + ".stages.csv");
+      if (!stage_file) throw std::runtime_error("cannot open stage profile for " + filename);
+      stage_file.precision(17);
+      stage_file << "timestamp,stage,start_mono_s,end_mono_s\n";
+      pose_profile.open(filename + ".publish.csv");
+      if (!pose_profile) throw std::runtime_error("cannot open pose publication profile for " + filename);
+      pose_profile << "pose_stamp_ns,begin_mono_s,pose_end_mono_s,path_end_mono_s\n" << std::setprecision(17);
+      profile_enabled = true;
+      performance_file.precision(17);
+      Perf::header(performance_file);
+
+    }
+    auto params = _app->get_params();
+    pipeline_preparation = params.use_klt && !params.downsample_cameras && params.state_options.num_cameras == 2;
+    diagnostics_worker = std::thread(&ROS2Visualizer::diagnostics_loop, this);
+    if (pipeline_preparation) preparation_worker = std::thread(&ROS2Visualizer::prepare_loop, this);
+    pose_worker = std::thread(&ROS2Visualizer::pose_output_loop, this);
     ordered_worker = std::thread(&ROS2Visualizer::ordered_loop, this);
   }
 
@@ -225,7 +264,34 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     // Create sync filter (they have unique pointers internally, so we have to use move logic here...)
     auto image_sub0 = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>(_node, cam_topic0);
     auto image_sub1 = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>(_node, cam_topic1);
-    auto sync = std::make_shared<message_filters::Synchronizer<sync_pol>>(sync_pol(10), *image_sub0, *image_sub1);
+    if (profile_enabled) {
+      auto measure = [this](int eye, const sensor_msgs::msg::Image::ConstSharedPtr &msg) {
+        auto &stats = eye_input[eye];
+        const int64_t ns = rclcpp::Time(msg->header.stamp).nanoseconds();
+        if (stats.messages++) {
+          const auto gap = ns - stats.last_ns;
+          stats.long_gaps += gap > 50000000;
+          stats.max_gap_ns = std::max(stats.max_gap_ns, gap);
+        } else {
+          stats.first_ns = ns;
+        }
+        stats.last_ns = ns;
+        stats.receipts.emplace_back(ns, Perf::Clock::now());
+        if (stats.receipts.size() > 32) stats.receipts.pop_front();
+      };
+      using ImagePtr = sensor_msgs::msg::Image::ConstSharedPtr;
+      image_sub0->registerCallback(std::function<void(const ImagePtr &)>([measure](const ImagePtr &msg) { measure(0, msg); }));
+      image_sub1->registerCallback(std::function<void(const ImagePtr &)>([measure](const ImagePtr &msg) { measure(1, msg); }));
+    }
+    sync_pol policy(10);
+    if (ordered && use_px4_imu) {
+      // X5 delivers each eye at 30 Hz. A conservative minimum stamp spacing
+      // lets ApproximateTime finalize a sub-ms pair as soon as both eyes arrive.
+      const rclcpp::Duration min_spacing(0, 3000000);
+      policy.setInterMessageLowerBound(0, min_spacing);
+      policy.setInterMessageLowerBound(1, min_spacing);
+    }
+    auto sync = std::make_shared<message_filters::Synchronizer<sync_pol>>(std::move(policy), *image_sub0, *image_sub1);
     sync->registerCallback(std::bind(&ROS2Visualizer::callback_stereo, this, std::placeholders::_1, std::placeholders::_2, 0, 1));
     // sync->registerCallback([](const sensor_msgs::msg::Image::SharedPtr msg0, const sensor_msgs::msg::Image::SharedPtr msg1)
     // {callback_stereo(msg0, msg1, 0, 1);});
@@ -234,8 +300,10 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     sync_cam.push_back(sync);
     sync_subs_cam.push_back(image_sub0);
     sync_subs_cam.push_back(image_sub1);
-    PRINT_INFO("subscribing to cam (stereo): %s\n", cam_topic0.c_str());
-    PRINT_INFO("subscribing to cam (stereo): %s\n", cam_topic1.c_str());
+    PRINT_INFO(OV_CONSOLE_TEXT("subscribing to cam (stereo): %s\n",
+            "已订阅双目图像话题：%s\n"), cam_topic0.c_str());
+    PRINT_INFO(OV_CONSOLE_TEXT("subscribing to cam (stereo): %s\n",
+            "已订阅双目图像话题：%s\n"), cam_topic1.c_str());
   } else {
     // Now we should add any non-stereo callbacks here
     for (int i = 0; i < _app->get_params().state_options.num_cameras; i++) {
@@ -250,7 +318,8 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
       auto sub = _node->create_subscription<sensor_msgs::msg::Image>(
           cam_topic, 10, [this, i](const sensor_msgs::msg::Image::SharedPtr msg0) { callback_monocular(msg0, i); });
       subs_cam.push_back(sub);
-      PRINT_INFO("subscribing to cam (mono): %s\n", cam_topic.c_str());
+      PRINT_INFO(OV_CONSOLE_TEXT("subscribing to cam (mono): %s\n",
+            "已订阅单目图像话题：%s\n"), cam_topic.c_str());
     }
   }
 }
@@ -258,7 +327,8 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
 void ROS2Visualizer::visualize() {
 
   // Return if we have already visualized
-  if (last_visualization_timestamp == _app->get_state()->_timestamp && _app->initialized())
+  const bool pose_ready = ordered ? ordered_pose_current : _app->initialized();
+  if (last_visualization_timestamp == _app->get_state()->_timestamp && pose_ready)
     return;
   last_visualization_timestamp = _app->get_state()->_timestamp;
 
@@ -271,7 +341,7 @@ void ROS2Visualizer::visualize() {
     publish_images();
 
   // Return if we have not inited
-  if (!_app->initialized())
+  if (!pose_ready)
     return;
 
   // Save the start time of this dataset
@@ -306,7 +376,7 @@ void ROS2Visualizer::visualize() {
 void ROS2Visualizer::visualize_odometry(double timestamp) {
 
   // Return if we have not inited and a second has passes
-  if (!_app->initialized() || (timestamp - _app->initialized_time()) < 1)
+  if (!(ordered ? ordered_pose_current : _app->initialized()) || (timestamp - _app->initialized_time()) < 1)
     return;
 
   // Get fast propagate state at the desired timestamp
@@ -358,7 +428,10 @@ void ROS2Visualizer::visualize_odometry(double timestamp) {
         odomIinM.twist.covariance[6 * r + c] = cov_plus(r + 6, c + 6);
       }
     }
-    pub_odomimu->publish(odomIinM);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      pub_odomimu->publish(odomIinM);
+    }
   }
 
   // Publish our transform on TF
@@ -371,7 +444,10 @@ void ROS2Visualizer::visualize_odometry(double timestamp) {
   trans.header.frame_id = "global";
   trans.child_frame_id = "imu";
   if (publish_global2imu_tf) {
-    mTfBr->sendTransform(trans);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      mTfBr->sendTransform(trans);
+    }
   }
 
   // Loop through each camera calibration and publish it
@@ -381,7 +457,10 @@ void ROS2Visualizer::visualize_odometry(double timestamp) {
     trans_calib.header.frame_id = "imu";
     trans_calib.child_frame_id = "cam" + std::to_string(calib.first);
     if (publish_calibration_tf) {
-      mTfBr->sendTransform(trans_calib);
+      {
+        ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+        mTfBr->sendTransform(trans_calib);
+      }
     }
   }
 }
@@ -469,11 +548,13 @@ void ROS2Visualizer::visualize_final() {
 
   // Print the total time
   rT2 = boost::posix_time::microsec_clock::local_time();
-  PRINT_INFO(REDPURPLE "TIME: %.3f seconds\n\n" RESET, (rT2 - rT1).total_microseconds() * 1e-6);
+  PRINT_INFO(OV_CONSOLE_TEXT(REDPURPLE "TIME: %.3f seconds\n\n" RESET,
+            REDPURPLE "运行总时长：%.3f 秒\n\n" RESET), (rT2 - rT1).total_microseconds() * 1e-6);
 }
 
 void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr msg) {
 
+  const auto start = profile_enabled ? Perf::Clock::now() : Perf::Time{};
   // convert into correct format
   ov_core::ImuData message;
   message.timestamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
@@ -481,24 +562,60 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
   message.am << msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z;
 
   process_inertial(message);
+  if (profile_enabled) finish_imu_callback(start);
+}
+
+void ROS2Visualizer::finish_imu_callback(Perf::Time start) {
+  std::lock_guard<std::mutex> lock(camera_queue_mtx);
+  max_imu_callback_ms = std::max(max_imu_callback_ms, Perf::ms(start, Perf::Clock::now()));
+  if (last_imu_start != Perf::Time{})
+    max_imu_interarrival_ms = std::max(max_imu_interarrival_ms, Perf::ms(last_imu_start, start));
+  last_imu_start = start;
+  ++imu_callbacks;
 }
 
 void ROS2Visualizer::process_inertial(const ov_core::ImuData &message) {
   if (ordered) {
     std::lock_guard<std::mutex> lock(camera_queue_mtx);
     if (ordered_stop) return;
+    if (!incident_dir.empty()) {
+      if (incident_imu.size() == 2048) incident_imu.pop_front();
+      incident_imu.push_back(message);
+    }
     if (message.timestamp <= newest_imu) return ordered_fault("non-increasing IMU timestamp");
     if (newest_imu >= 0) {
       largest_imu_gap = std::max(largest_imu_gap, message.timestamp - newest_imu);
       if (cam_count > 0 && message.timestamp - newest_imu > 0.020) return ordered_fault("IMU gap above 20 ms");
     }
+    const bool first_imu = newest_imu < 0;
     newest_imu = message.timestamp;
+    if (profile_enabled) {
+      for (auto &p : pending_profile) {
+        if (p.timestamp + coverage_offset > newest_imu) break;
+        if (p.covered == Perf::Time{}) p.covered = Perf::Clock::now();
+      }
+    }
     if (imu_queue.size() >= 2048) {
       if (cam_count != 0) return ordered_fault("IMU buffer full; camera stalled");
+      if (profile_enabled) imu_arrivals.pop_front();
       imu_queue.pop_front(); // bounded pre-roll before camera startup
     }
     ++imu_count;
     imu_queue.push_back(message);
+    if (first_imu && pipeline_preparation) {
+      // The prep worker waits for first IMU, so it cannot own this FIFO head yet.
+      // Only remove exposures strictly older than all available IMU measurements.
+      size_t uncovered = 0;
+      while (!camera_queue.empty() && camera_queue.front().timestamp + coverage_offset < message.timestamp) {
+        camera_queue.pop_front();
+        if (profile_enabled) pending_profile.pop_front();
+        ++uncovered;
+      }
+      if (uncovered) RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("ordered: %zu startup pairs before first IMU stamp",
+            "【启动】有 %zu 对图像早于首条惯性数据。"), uncovered);
+      prepare_ready.notify_one();
+    }
+    if (profile_enabled) imu_arrivals.push_back(Perf::Clock::now());
     ready.notify_one();
     return;
   }
@@ -569,7 +686,8 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
   try {
     cv_ptr = cv_bridge::toCvShare(msg0, sensor_msgs::image_encodings::MONO8);
   } catch (cv_bridge::Exception &e) {
-    PRINT_ERROR("cv_bridge exception: %s", e.what());
+    PRINT_ERROR(OV_CONSOLE_TEXT("cv_bridge exception: %s",
+            "图像格式转换异常：%s"), e.what());
     return;
   }
 
@@ -596,10 +714,15 @@ void ROS2Visualizer::callback_monocular(const sensor_msgs::msg::Image::SharedPtr
 void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr msg0, const sensor_msgs::msg::Image::ConstSharedPtr msg1,
                                      int cam_id0, int cam_id1) {
 
+  const auto pair_callback = profile_enabled ? Perf::Clock::now() : Perf::Time{};
+
   // Check if we should drop this image
   double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
   if (ordered) {
-    // Average rate budget, not a minimum inter-frame spacing: preserve short bursts.
+    if (ordered_stop.load(std::memory_order_relaxed)) return;
+    // Full-rate X5 mode: all valid pairs proceed to the bounded FIFO. Keep the
+    // original token budget only for explicitly sub-30-Hz configurations.
+    const double target = _app->get_params().track_frequency;
     const double right = msg1->header.stamp.sec + msg1->header.stamp.nanosec * 1e-9;
     if (std::abs(right - timestamp) > 0.001) { ++skew_skips; return; }
     if (prev_pair_time >= 0) {
@@ -607,11 +730,13 @@ void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedP
         std::lock_guard<std::mutex> lock(camera_queue_mtx);
         return ordered_fault("non-increasing stereo stamp");
       }
-      cam_tokens = std::min(3., cam_tokens + (timestamp - prev_pair_time) * _app->get_params().track_frequency);
+      if (target < 30.) cam_tokens = std::min(3., cam_tokens + (timestamp - prev_pair_time) * target);
     }
     prev_pair_time = timestamp;
-    if (cam_tokens < 1.) { ++rate_skips; return; }
-    cam_tokens -= 1.;
+    if (target < 30.) {
+      if (cam_tokens < 1.) { ++rate_skips; return; }
+      cam_tokens -= 1.;
+    }
   } else {
     double time_delta = 1.0 / _app->get_params().track_frequency;
     if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() && timestamp < camera_last_timestamp.at(cam_id0) + time_delta)
@@ -619,12 +744,36 @@ void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedP
     camera_last_timestamp[cam_id0] = timestamp;
   }
 
+  Perf row;
+  auto *profile = profile_enabled ? &row : nullptr;
+  if (profile) {
+    auto receipt = [&](int eye, int64_t ns) {
+      const auto &recent = eye_input[eye].receipts;
+      const auto found = std::find_if(recent.rbegin(), recent.rend(),
+                                      [&](const auto &entry) { return entry.first == ns; });
+      return found == recent.rend() ? Perf::Time{} : found->second;
+    };
+    const auto left = receipt(0, rclcpp::Time(msg0->header.stamp).nanoseconds());
+    const auto right = receipt(1, rclcpp::Time(msg1->header.stamp).nanoseconds());
+    auto seconds = [](Perf::Time time) {
+      return time == Perf::Time{} ? -1.0 : std::chrono::duration<double>(time.time_since_epoch()).count();
+    };
+    row.left_callback_mono_s = seconds(left);
+    row.right_callback_mono_s = seconds(right);
+    row.pair_callback_mono_s = seconds(pair_callback);
+    row.stereo_sync_wait_ms = left == Perf::Time{} || right == Perf::Time{}
+                                ? -1.0 : Perf::ms(std::max(left, right), pair_callback);
+    row.stereo_arrival_skew_ms = left == Perf::Time{} || right == Perf::Time{}
+                                  ? -1.0 : std::abs(Perf::ms(left, right));
+  }
+  ov_core::FrameTimer convert(profile, &Perf::convert_ms);
   // Get the image
   cv_bridge::CvImageConstPtr cv_ptr0;
   try {
     cv_ptr0 = cv_bridge::toCvShare(msg0, sensor_msgs::image_encodings::MONO8);
   } catch (cv_bridge::Exception &e) {
-    PRINT_ERROR("cv_bridge exception: %s", e.what());
+    PRINT_ERROR(OV_CONSOLE_TEXT("cv_bridge exception: %s",
+            "图像格式转换异常：%s"), e.what());
     return;
   }
 
@@ -633,38 +782,68 @@ void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedP
   try {
     cv_ptr1 = cv_bridge::toCvShare(msg1, sensor_msgs::image_encodings::MONO8);
   } catch (cv_bridge::Exception &e) {
-    PRINT_ERROR("cv_bridge exception: %s", e.what());
+    PRINT_ERROR(OV_CONSOLE_TEXT("cv_bridge exception: %s",
+            "图像格式转换异常：%s"), e.what());
     return;
   }
 
+  convert.stop();
+  ov_core::FrameTimer copy(profile, &Perf::copy_ms);
   // Create the measurement
   ov_core::CameraData message;
   message.timestamp = cv_ptr0->header.stamp.sec + cv_ptr0->header.stamp.nanosec * 1e-9;
   message.sensor_ids.push_back(cam_id0);
   message.sensor_ids.push_back(cam_id1);
-  message.images.push_back(cv_ptr0->image.clone());
-  message.images.push_back(cv_ptr1->image.clone());
+  // BGR8 -> MONO8 conversion allocated an OpenCV-owned output. Its Mat
+  // reference keeps those pixels alive. Shared MONO8 may alias the ROS message
+  // instead, so keep the owning clone for it and all other source encodings.
+  auto own_gray = [](const auto &src, const cv_bridge::CvImageConstPtr &gray) -> cv::Mat {
+    if (src->encoding == sensor_msgs::image_encodings::BGR8 && gray->image.u) return gray->image;
+    return gray->image.clone();
+  };
+  message.images.push_back(own_gray(msg0, cv_ptr0));
+  message.images.push_back(own_gray(msg1, cv_ptr1));
 
+  copy.stop();
   // Load the mask if we are using it, else it is empty
   // TODO: in the future we should get this from external pixel segmentation
   if (_app->get_params().use_mask) {
     message.masks.push_back(_app->get_params().masks.at(cam_id0));
     message.masks.push_back(_app->get_params().masks.at(cam_id1));
   } else {
-    // message.masks.push_back(cv::Mat(cv_ptr0->image.rows, cv_ptr0->image.cols, CV_8UC1, cv::Scalar(255)));
-    message.masks.push_back(cv::Mat::zeros(cv_ptr0->image.rows, cv_ptr0->image.cols, CV_8UC1));
-    message.masks.push_back(cv::Mat::zeros(cv_ptr1->image.rows, cv_ptr1->image.cols, CV_8UC1));
+    for (int eye = 0; eye < 2; ++eye) {
+      const auto size = message.images[eye].size();
+      if (unmasked_eye[eye].size() != size) unmasked_eye[eye] = cv::Mat::zeros(size, CV_8U);
+      message.masks.push_back(unmasked_eye[eye]);
+    }
   }
 
   // append it to our queue of images
   std::lock_guard<std::mutex> lck(camera_queue_mtx);
   if (ordered) {
     if (ordered_stop) return;
-    if (camera_queue.size() >= 24) return ordered_fault("stereo queue full; worker overloaded");
+    if (!incident_dir.empty()) {
+      if (incident_pairs.size() == 96) incident_pairs.pop_front();
+      incident_pairs.push_back({rclcpp::Time(msg0->header.stamp).nanoseconds(), rclcpp::Time(msg1->header.stamp).nanoseconds(),
+                                message.images[0], message.images[1]});
+    }
+    // DDS discovery can bring the camera online before the first IMU sample.
+    // Hold a bounded startup window until its measurement-time coverage is known.
+    if (camera_queue.size() >= (newest_imu < 0 ? 64u : 24u))
+      return ordered_fault(newest_imu < 0 ? "no IMU during stereo startup" : "stereo queue full; worker overloaded");
+    if (profile_enabled) {
+      row.rx_tid = Perf::tid();
+      row.rx_cpu = Perf::cpu();
+      row.timestamp = timestamp;
+      row.enqueued = Perf::Clock::now();
+      if (timestamp + coverage_offset <= newest_imu) row.covered = row.enqueued;
+      pending_profile.push_back(row);
+    }
     newest_cam = timestamp;
     ++cam_count;
     camera_queue.emplace_back(std::move(message));
     max_depth = std::max(max_depth, camera_queue.size());
+    prepare_ready.notify_one();
     ready.notify_one();
     return;
   }
@@ -681,75 +860,365 @@ void ROS2Visualizer::stop_ordered() {
     ordered_stop = true;
   }
   ready.notify_one();
+  prepare_ready.notify_one();
   ordered_worker.join();
-  RCLCPP_INFO(_node->get_logger(), "ordered: imu_rx=%zu imu_fed=%zu max_imu_gap_ms=%.3f cam_accepted=%zu frames_done=%zu queue_peak=%zu rate_skips=%zu skew_skips=%zu overload_skips_total=%zu",
+  {
+    std::lock_guard<std::mutex> lock(pose_mutex);
+    pose_done = true;
+  }
+  pose_ready.notify_one();
+  pose_worker.join();
+  RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("ordered: pose_sent=%zu pose_fifo_peak=%zu",
+            "【退出统计】已发送位姿=%zu 条，位姿发布队列峰值=%zu 条"), pose_sent, pose_peak);
+  if (preparation_worker.joinable()) preparation_worker.join();
+  {
+    std::lock_guard<std::mutex> lock(diagnostics_mtx);
+    diagnostics_done = true;
+  }
+  diagnostics_ready.notify_one();
+  diagnostics_worker.join();
+  if (console_write_failures) RCLCPP_WARN(_node->get_logger(), OV_CONSOLE_TEXT("console frame logs not fully written=%zu (output sink unavailable)",
+            "【日志】有 %zu 帧的日志未完整写入（输出端不可用）。"), console_write_failures);
+  if (diagnostics_dropped) RCLCPP_WARN(_node->get_logger(), OV_CONSOLE_TEXT("diagnostic jobs omitted (profile or console)=%zu",
+            "【日志】未写入的诊断任务（逐帧统计或终端日志）=%zu 个"), diagnostics_dropped);
+  for (int eye = 0; eye < 2; ++eye) {
+    const auto &s = eye_input[eye];
+    if (s.messages > 1 && s.last_ns > s.first_ns)
+      RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("ordered: raw_eye=%d messages=%zu source_hz=%.3f gaps_above_50ms=%zu max_gap_ms=%.3f",
+            "【相机输入】相机编号=%d，收到=%zu 张，输入频率=%.3f 赫兹，超过 50 毫秒的间隔=%zu 次，最大间隔=%.3f 毫秒"), eye,
+                  s.messages, (s.messages - 1) * 1e9 / (s.last_ns - s.first_ns), s.long_gaps, s.max_gap_ns * 1e-6);
+  }
+  if (!incident_reason.empty() && !incident_dir.empty()) write_incident();
+  RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("ordered: imu_rx=%zu imu_fed=%zu max_imu_gap_ms=%.3f cam_accepted=%zu frames_done=%zu queue_peak=%zu rate_skips=%zu skew_skips=%zu overload_skips_total=%zu",
+            "【退出统计】惯性数据：收到=%zu 条，送入估计器=%zu 条，最大间隔=%.3f 毫秒；双目图像：接收=%zu 对，处理完成=%zu 对，队列峰值=%zu 对；按频率跳过=%zu 对，时间不同步跳过=%zu 对，累计过载跳帧=%zu 对"),
               imu_count, imu_fed, largest_imu_gap * 1000, cam_count, frames_done, max_depth, rate_skips, skew_skips, overload_skips);
 }
 
+namespace {
+uint64_t steady_microseconds() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
+
+void ROS2Visualizer::mark_worker_phase(WorkerPhase phase) {
+  worker_progress.store((steady_microseconds() << 3) | static_cast<uint64_t>(phase), std::memory_order_relaxed);
+}
+
 void ROS2Visualizer::ordered_fault(const char *reason) {
-  RCLCPP_ERROR(_node->get_logger(), "ordered: %s; stopping estimator output, restart after checking inputs "
-                                   "(stereo_pending=%zu imu_pending=%zu latest_imu_minus_front_cam_ms=%.1f)",
-               reason, camera_queue.size(), imu_queue.size(),
-               camera_queue.empty() ? 0.0 : 1000 * (newest_imu - camera_queue.front().timestamp - fixed_offset));
+  if (incident_reason.empty()) incident_reason = reason;
+  const auto snapshot = worker_progress.load(std::memory_order_relaxed);
+  static const char *const names[] = {OV_CONSOLE_TEXT("waiting", "等待"), OV_CONSOLE_TEXT("imu_feed", "送入惯性数据"), OV_CONSOLE_TEXT("estimate", "估计"), OV_CONSOLE_TEXT("publish", "发布"), OV_CONSOLE_TEXT("profile_or_log", "统计或日志")};
+  const auto phase_age_ms = snapshot ? (steady_microseconds() - (snapshot >> 3)) * .001 : 0.;
+  const char *display_reason = reason;
+  if (ov_core::chinese_console()) {
+    static const struct { const char *id, *text; } reasons[] = {
+      {"non-increasing IMU timestamp", "惯性数据时间戳未递增"},
+      {"IMU gap above 20 ms", "惯性数据间隔超过 20 毫秒"},
+      {"IMU buffer full; camera stalled", "惯性缓冲区已满，相机输入停滞"},
+      {"non-increasing stereo stamp", "双目图像时间戳未递增"},
+      {"no IMU during stereo startup", "启动双目处理时未收到惯性数据"},
+      {"stereo queue full; worker overloaded", "双目图像队列已满，估计线程处理不过来"},
+      {"non-increasing calibrated camera to IMU time boundary", "校准后的相机到惯性时间边界未递增"},
+      {"invalid calibrated camera to IMU time boundary", "校准后的相机到惯性时间边界无效"},
+      {"pose publication FIFO full", "位姿发布队列已满"},
+    };
+    for (const auto &r : reasons) if (std::strcmp(r.id, reason) == 0) { display_reason = r.text; break; }
+  }
+  RCLCPP_ERROR(_node->get_logger(), OV_CONSOLE_TEXT("ordered: %s; stopping estimator output, restart after checking inputs "
+                                   "(stereo_pending=%zu imu_pending=%zu latest_imu_minus_front_cam_ms=%.1f "
+                                   "prepared_head=%s worker_phase=%s phase_wall_ms=%.1f)",
+            "【定位故障】%s；已停止输出位姿，请检查输入后重启。待处理双目=%zu 对，待处理惯性数据=%zu 条，最新惯性数据与队首图像的时间差=%.1f 毫秒，队首已预处理=%s，估计线程阶段=%s，该阶段已用=%.1f 毫秒"),
+               display_reason, camera_queue.size(), imu_queue.size(),
+               camera_queue.empty() ? 0.0 : 1000 * (newest_imu - camera_queue.front().timestamp - coverage_offset),
+               !pipeline_preparation ? OV_CONSOLE_TEXT("disabled", "未启用") : (prepared_front ? OV_CONSOLE_TEXT("yes", "是") : OV_CONSOLE_TEXT("no", "否")),
+               snapshot ? names[snapshot & 7] : OV_CONSOLE_TEXT("startup", "启动"), phase_age_ms);
   ordered_stop = true;
+  prepare_ready.notify_one();
   ready.notify_one();
+}
+
+// Called after the executor and both workers have stopped. No I/O on acquisition threads.
+void ROS2Visualizer::write_incident() {
+  try {
+    auto output = [&](const std::string &name) {
+      std::ofstream file;
+      file.exceptions(std::ios::badbit | std::ios::failbit);
+      file.open(incident_dir + "/" + name, std::ios::binary);
+      return file;
+    };
+    auto pairs = output("pairs.csv");
+    pairs << "index,left_ns,right_ns\n";
+    size_t i = 0;
+    for (const auto &pair : incident_pairs) {
+      for (int eye = 0; eye < 2; ++eye) {
+        const auto &img = eye ? pair.right : pair.left;
+        auto file = output(std::to_string(i) + (eye ? "-right.pgm" : "-left.pgm"));
+        file << "P5\n" << img.cols << ' ' << img.rows << "\n255\n";
+        for (int y = 0; y < img.rows; ++y) file.write(img.ptr<char>(y), img.cols);
+        file.close();
+      }
+      pairs << i++ << ',' << pair.left_ns << ',' << pair.right_ns << '\n';
+    }
+    pairs.close();
+    auto imu = output("imu0.csv");
+    imu << "stamp_ns,wx,wy,wz,ax,ay,az\n" << std::setprecision(17);
+    for (const auto &m : incident_imu) {
+      imu << std::llround(m.timestamp * 1e9);
+      for (const auto &v : {m.wm, m.am}) imu << ',' << v.x() << ',' << v.y() << ',' << v.z();
+      imu << '\n';
+    }
+    imu.close();
+    auto done = output("complete.txt");
+    done << incident_reason << '\n' << i << " stereo pairs, " << incident_imu.size() << " IMU samples\n";
+    done.close();
+    RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("Saved fault window to %s",
+            "【现场记录】故障窗口已保存至 %s"), incident_dir.c_str());
+  } catch (const std::exception &e) {
+    RCLCPP_ERROR(_node->get_logger(), OV_CONSOLE_TEXT("Incomplete fault window in %s: %s",
+            "【现场记录】%s 中的故障窗口未保存完整：%s"), incident_dir.c_str(), e.what());
+  }
+}
+
+// Slow output devices must not hold the frame FIFO. Only diagnostic records
+// may be lost if the writer stays blocked; counted and reported at shutdown.
+void ROS2Visualizer::diagnostics_loop() {
+  for (;;) {
+    std::deque<DiagnosticJob> batch;
+    {
+      std::unique_lock<std::mutex> lock(diagnostics_mtx);
+      diagnostics_ready.wait(lock, [&] { return diagnostics_done || !diagnostics_queue.empty(); });
+      if (diagnostics_queue.empty()) return;
+      batch.swap(diagnostics_queue);
+    }
+    for (const auto &job : batch) {
+      if (!job.console.empty()) {
+        // Do not retry a partial log: stdout can be a permanently full pipe.
+        const auto n = std::fwrite(job.console.data(), 1, job.console.size(), stdout);
+        const auto flushed = std::fflush(stdout);
+        if (flushed != 0 || n != job.console.size() || std::ferror(stdout)) {
+          ++console_write_failures;
+          std::clearerr(stdout);
+        }
+      }
+      const auto &row = job.row;
+      if (profile_enabled) {
+        row.write(performance_file);
+        for (const auto &span : row.spans)
+          stage_file << row.timestamp << ',' << span.name << ',' << std::chrono::duration<double>(span.begin.time_since_epoch()).count()
+                     << ',' << std::chrono::duration<double>(span.end.time_since_epoch()).count() << '\n';
+      }
+      if (profile_enabled && job.number % 30 == 0)
+        RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("profile stamp=%.6f %s compute=%.2f queue=%.2f imu_wait=%.2f klt_wall=%.2f "
+                    "msckf=%.2f slam=%.2f publish=%.2f log=%.2f ms tracks=%.0f/%.0f inliers=%.0f/%.0f "
+                    "total=%.2f imu_q=%.0f imu_cb_max=%.3f imu_arrival_max=%.2f new/lost=%.0f/%.0f klt_tids=%.0f cpu_rx/est=%.0f/%.0f",
+            "【逐帧诊断】图像时间=%.6f 秒，阶段=%s；耗时（毫秒）：计算=%.2f，排队=%.2f，等待惯性数据=%.2f，光流跟踪=%.2f，多状态约束更新=%.2f，地标更新=%.2f，发布=%.2f，日志=%.2f；左右跟踪点=%.0f/%.0f，内点/候选=%.0f/%.0f，总耗时=%.2f 毫秒，惯性队列=%.0f 条，惯性回调最长=%.3f 毫秒，到达间隔最长=%.2f 毫秒，新增/丢失点=%.0f/%.0f，光流线程数=%.0f，接收/估计所用核=%.0f/%.0f"),
+                    row.timestamp, (ov_core::chinese_console() ? (std::strcmp(row.phase, "track") == 0 ? "跟踪" : "初始化") : row.phase), row.frame_compute_ms, row.queue_wait_ms, row.imu_wait_ms, row.klt_wall_ms,
+                    row.msckf_total_ms, row.slam_update_ms, row.publish_ms, row.log_ms, row.tracked_left, row.tracked_right,
+                    row.msckf_inliers, row.msckf_candidates, row.frame_total_ms, row.imu_queue_size, row.imu_callback_ms,
+                    row.imu_interarrival_ms, row.newly_added_features, row.lost_features, row.klt_threads, row.rx_cpu, row.est_cpu);
+      if (job.number % 120 == 0) {
+        RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("ordered: frames=%zu window_max_est_ms=%.1f window_max_viz_ms=%.1f "
+                                        "window_max_cam_backlog_ms=%.1f trail_points=%zu overload_skips_total=%zu",
+            "【实时处理】累计处理=%zu 对；最近 120 对：估计最长=%.1f 毫秒，可视化发布最长=%.1f 毫秒，取图时最大积压时间差=%.1f 毫秒；显示轨迹点=%zu，累计过载跳帧=%zu 对"),
+                    job.number, job.est, job.viz, job.backlog, job.trail_points, job.skips);
+      }
+    }
+  }
+}
+
+// Prepare only the head of the existing bounded FIFO. The estimator cannot pop
+// it until prepared_front is committed under the same lock. The next frame's
+// pixels can be processed while the estimator updates this frame's state.
+void ROS2Visualizer::prepare_loop() {
+  for (;;) {
+    ov_core::CameraData cam;
+    {
+      std::unique_lock<std::mutex> lock(camera_queue_mtx);
+      prepare_ready.wait(lock, [&] { return ordered_stop || (newest_imu >= 0 && !camera_queue.empty() && !prepared_front); });
+      if (ordered_stop) return;
+      cam = camera_queue.front(); // owning cv::Mat headers, not a new image copy
+    }
+    Perf timing;
+    auto prepared = std::make_unique<ov_core::PreparedKltFrame>();
+    // Build pyramids ahead; detect FAST only in cells requested by the tracker.
+    try {
+      Perf::current() = profile_enabled ? &timing : nullptr;
+      _app->prepare_ordered_camera(cam, *prepared);
+      Perf::current() = nullptr;
+    } catch (const std::exception &e) {
+      Perf::current() = nullptr;
+      std::lock_guard<std::mutex> lock(camera_queue_mtx);
+      ordered_fault(e.what());
+      return;
+    }
+    std::lock_guard<std::mutex> lock(camera_queue_mtx);
+    if (ordered_stop) return;
+    prepared_timing = std::move(timing);
+    prepared_front = std::move(prepared);
+    ready.notify_one();
+  }
 }
 
 void ROS2Visualizer::ordered_loop() {
   using Clock = std::chrono::steady_clock;
   using Milliseconds = std::chrono::duration<double, std::milli>;
   double fed_until = -1;
-  double previous_camera = -1;
+  double previous_end = -1;
   double max_est_ms = 0, max_viz_ms = 0, max_backlog_ms = 0;
   while (true) {
+    mark_worker_phase(WorkerPhase::Waiting);
     ov_core::CameraData cam;
     std::vector<ov_core::ImuData> batch;
+    Perf row;
+    std::unique_ptr<ov_core::PreparedKltFrame> prepared;
+    Perf::Time dequeued;
     {
       std::unique_lock<std::mutex> lock(camera_queue_mtx);
-      ready.wait(lock, [&] { return ordered_stop || (!camera_queue.empty() && newest_imu >= camera_queue.front().timestamp + fixed_offset); });
+      ready.wait(lock, [&] { return ordered_stop || (!camera_queue.empty() && (!pipeline_preparation || prepared_front) && newest_imu >= camera_queue.front().timestamp + coverage_offset); });
       if (ordered_stop) return;
       const double backlog = newest_cam - camera_queue.front().timestamp;
       max_backlog_ms = std::max(max_backlog_ms, 1000 * backlog);
-      // Once initialization has settled, recover from bursts without discarding
-      // inertial increments or creating long gaps between tracking images.
-      if (backlog > 0.15 && _app->initialized() && previous_camera - _app->initialized_time() > 4.0) {
-        // Permit wider spacing only when the short-gap policy cannot keep up.
-        const double max_visual_gap = backlog > 0.23 ? 0.31 : 0.20;
-        while (camera_queue.size() >= 2) {
-          const double next = camera_queue[1].timestamp;
-          if (next - previous_camera > max_visual_gap || next + fixed_offset > newest_imu)
-            break;
-          camera_queue.pop_front();
-          ++overload_skips;
+      const auto queue_depth = camera_queue.size();
+      // Measurement-time span can grow during burst delivery even when the oldest
+      // frame has spent little wall time in the queue. Consume every admitted
+      // stereo pair in FIFO order; the bounded admission fault exposes overload.
+      if (profile_enabled) {
+        row = pending_profile.front();
+        pending_profile.pop_front();
+        row.phase = ordered_pose_started ? "track" : "init";
+        row.queue_size = queue_depth;
+        row.queue_span_ms = backlog * 1000;
+        dequeued = Clock::now();
+        row.dequeue_mono_s = std::chrono::duration<double>(dequeued.time_since_epoch()).count();
+        row.est_tid = Perf::tid();
+        row.est_cpu = Perf::cpu();
+        row.opencv_threads = cv::getNumThreads();
+        row.imu_queue_size = imu_queue.size();
+        if (!imu_queue.empty()) {
+          row.imu_oldest_age_ms = Perf::ms(imu_arrivals.front(), dequeued);
+          row.imu_queue_span_ms = 1000 * (newest_imu - imu_queue.front().timestamp);
         }
+        row.imu_callbacks = imu_callbacks;
+        row.imu_interarrival_ms = max_imu_interarrival_ms;
+        row.imu_callback_ms = max_imu_callback_ms;
+        imu_callbacks = 0;
+        max_imu_interarrival_ms = max_imu_callback_ms = 0;
+        row.queue_wait_ms = Perf::ms(row.enqueued, dequeued);
+        row.imu_wait_ms = Perf::ms(row.enqueued, row.covered);
+        row.ready_wait_ms = row.queue_wait_ms - row.imu_wait_ms;
       }
       cam = std::move(camera_queue.front());
       camera_queue.pop_front();
-      const double end = cam.timestamp + fixed_offset;
+      if (pipeline_preparation) {
+        prepared = std::move(prepared_front);
+        if (profile_enabled) {
+          row.preprocess_ms = prepared_timing.preprocess_ms;
+          row.pyramid_ms = prepared_timing.pyramid_ms;
+          row.spans = std::move(prepared_timing.spans);
+        }
+        prepare_ready.notify_one();
+      }
+      const double end = cam.timestamp + coverage_offset;
+      if (end <= previous_end) return ordered_fault("non-increasing calibrated camera to IMU time boundary");
+      previous_end = end;
       if (fed_until < 0 && (imu_queue.empty() || imu_queue.front().timestamp > end)) continue;
       while (fed_until < end && !imu_queue.empty()) {
         batch.push_back(imu_queue.front());
         fed_until = batch.back().timestamp;
         imu_queue.pop_front();
+        if (profile_enabled) imu_arrivals.pop_front();
       }
     }
-    previous_camera = cam.timestamp;
+    FrameConsole console;
+    row.imu_batch_samples = batch.size();
+    Perf::current() = profile_enabled ? &row : nullptr;
     const auto begin = Clock::now();
+    mark_worker_phase(WorkerPhase::FeedingImu);
     for (const auto &imu : batch) _app->feed_measurement_imu(imu);
     imu_fed += batch.size();
-    _app->feed_measurement_camera(cam);
+    mark_worker_phase(WorkerPhase::Estimating);
+    _app->feed_measurement_camera(cam, prepared.get());
+    if (_app->get_state()->_options.do_calib_camera_timeoffset) {
+      // Only this worker reads EKF state. Hand the post-update time shift to
+      // ingress under the FIFO lock before it is used for the next exposure.
+      const double next_offset = _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
+      std::lock_guard<std::mutex> lock(camera_queue_mtx);
+      if (!std::isfinite(next_offset)) {
+        Perf::current() = nullptr;
+        return ordered_fault("invalid calibrated camera to IMU time boundary");
+      }
+      if (profile_enabled && next_offset != coverage_offset) {
+        for (auto &pending : pending_profile) {
+          if (pending.timestamp + next_offset > newest_imu) pending.covered = Perf::Time{};
+          else if (pending.covered == Perf::Time{}) pending.covered = Perf::Clock::now();
+        }
+      }
+      coverage_offset = next_offset;
+    }
     ++frames_done;
-    if (!rclcpp::ok()) return;
+    if (!rclcpp::ok() || ordered_stop.load(std::memory_order_relaxed)) { Perf::current() = nullptr; return; }
     const auto after_est = Clock::now();
+    mark_worker_phase(WorkerPhase::Publishing);
+    // A successful ZUPT also advances the real state and its covariance. Once
+    // ready, publish only states actually propagated to this camera stamp.
+    ordered_pose_started = ordered_pose_started || _app->initialized() || _app->stationary_update_accepted();
+    ordered_pose_current = ordered_pose_started && _app->get_state()->_timestamp == cam.timestamp;
+    ordered_state_imu_time = previous_end;
     visualize();
-    visualize_odometry(fed_until); // this mode publishes corrected, camera-rate odometry / TF
+    // Ordered pose, odometry and TF share the completed exposure snapshot.
+    const auto finished = Clock::now();
+    mark_worker_phase(WorkerPhase::Diagnostics);
+    Perf::current() = nullptr;
     max_est_ms = std::max(max_est_ms, Milliseconds(after_est - begin).count());
     max_viz_ms = std::max(max_viz_ms, Milliseconds(Clock::now() - after_est).count());
+    if (profile_enabled) {
+      row.frame_total_ms = Perf::ms(row.enqueued, finished);
+      row.frame_compute_ms = Perf::ms(dequeued, finished) - row.publish_ms - row.log_ms;
+    }
+    if (profile_enabled || !console.text.empty() || frames_done % 120 == 0) {
+      {
+        std::lock_guard<std::mutex> lock(diagnostics_mtx);
+        if (diagnostics_queue.size() < 512)
+          diagnostics_queue.push_back({std::move(row), frames_done, live_path.size(), overload_skips, max_est_ms, max_viz_ms, max_backlog_ms, std::move(console.text)});
+        else
+          ++diagnostics_dropped;
+      }
+      diagnostics_ready.notify_one();
+    }
     if (frames_done % 120 == 0) {
-      RCLCPP_INFO(_node->get_logger(), "ordered: frames=%zu window_max_est_ms=%.1f window_max_viz_ms=%.1f "
-                                      "window_max_cam_backlog_ms=%.1f trail_points=%zu overload_skips_total=%zu",
-                  frames_done, max_est_ms, max_viz_ms, max_backlog_ms, live_path.size(), overload_skips);
       max_est_ms = max_viz_ms = max_backlog_ms = 0;
+    }
+  }
+}
+
+void ROS2Visualizer::pose_output_loop() {
+  for (;;) {
+    PoseOutput output;
+    {
+      std::unique_lock<std::mutex> lock(pose_mutex);
+      pose_ready.wait(lock, [this] { return pose_done || !pose_fifo.empty(); });
+      if (pose_fifo.empty()) return;
+      output = std::move(pose_fifo.front());
+      pose_fifo.pop_front();
+    }
+    try {
+      const auto begin = Perf::Clock::now();
+      pub_poseimu->publish(output.pose);
+      const auto sent = Perf::Clock::now();
+      ++pose_sent;
+      if (!output.path.poses.empty()) pub_pathimu->publish(output.path);
+      const auto path_end = Perf::Clock::now();
+      if (output.odom) pub_odomimu->publish(*output.odom);
+      if (!output.transforms.empty()) mTfBr->sendTransform(output.transforms);
+      if (profile_enabled) {
+        using Seconds = std::chrono::duration<double>;
+        pose_profile << rclcpp::Time(output.pose.header.stamp).nanoseconds() << ',' << Seconds(begin.time_since_epoch()).count()
+                     << ',' << Seconds(sent.time_since_epoch()).count() << ',' << Seconds(path_end.time_since_epoch()).count() << '\n';
+      }
+    } catch (const std::exception &e) {
+      std::lock_guard<std::mutex> lock(camera_queue_mtx);
+      ordered_fault(e.what());
+      return;
     }
   }
 }
@@ -762,7 +1231,9 @@ void ROS2Visualizer::publish_state() {
   // We want to publish in the IMU clock frame
   // The timestamp in the state will be the last camera time
   double t_ItoC = state->_calib_dt_CAMtoIMU->value()(0);
-  double timestamp_inI = state->_timestamp + t_ItoC;
+  // The visual update can change dt after propagation. The new dt applies to
+  // the next interval; it must not re-date this state beyond its IMU coverage.
+  const double timestamp_inI = ordered ? ordered_state_imu_time : state->_timestamp + t_ItoC;
 
   // Create pose of IMU (note we use the bag time)
   geometry_msgs::msg::PoseWithCovarianceStamped poseIinM;
@@ -786,32 +1257,84 @@ void ROS2Visualizer::publish_state() {
       poseIinM.pose.covariance[6 * r + c] = covariance_posori(r, c);
     }
   }
-  pub_poseimu->publish(poseIinM);
-
-  //=========================================================
-  //=========================================================
-
-  // Append to our pose vector
   geometry_msgs::msg::PoseStamped posetemp;
   posetemp.header = poseIinM.header;
   posetemp.pose = poseIinM.pose.pose;
   if (ordered) {
-    // Sample by sensor time. A late-joining RViz still gets a recent trail, while
-    // serializing a Path on the estimator thread has fixed space and rate bounds.
-    if (last_path_sample >= 0 && timestamp_inI - last_path_sample < 0.25)
-      return;
-    last_path_sample = timestamp_inI;
-    if (live_path.size() == 256)
-      live_path.pop_front();
-    live_path.push_back(posetemp);
-    if (pub_pathimu->get_subscription_count() > 0) {
-      nav_msgs::msg::Path trail;
-      trail.header = posetemp.header;
-      trail.poses.assign(live_path.begin(), live_path.end());
-      pub_pathimu->publish(trail);
+    PoseOutput output;
+    output.pose = std::move(poseIinM);
+    // No DDS send and no forward extrapolation here. In particular, fed_until
+    // is an IMU timestamp, not another camera time to shift by t_ItoC.
+    if (publish_global2imu_tf) {
+      geometry_msgs::msg::TransformStamped tf;
+      tf.header = posetemp.header;
+      tf.child_frame_id = "imu";
+      tf.transform.rotation = posetemp.pose.orientation;
+      tf.transform.translation.x = posetemp.pose.position.x;
+      tf.transform.translation.y = posetemp.pose.position.y;
+      tf.transform.translation.z = posetemp.pose.position.z;
+      output.transforms.push_back(std::move(tf));
     }
+    if (publish_calibration_tf) {
+      for (const auto &calib : state->_calib_IMUtoCAM) {
+        auto tf = ROSVisualizerHelper::get_stamped_transform_from_pose(_node, calib.second, true);
+        tf.header.stamp = posetemp.header.stamp;
+        tf.header.frame_id = "imu";
+        tf.child_frame_id = "cam" + std::to_string(calib.first);
+        output.transforms.push_back(std::move(tf));
+      }
+    }
+    if (pub_odomimu->get_subscription_count() > 0) {
+      Eigen::Vector3d w;
+      double angular_variance;
+      if (_app->get_propagator()->measured_angular_rate(state, timestamp_inI, w, angular_variance)) {
+        output.odom = std::make_unique<nav_msgs::msg::Odometry>();
+        auto &odom = *output.odom;
+        odom.header = posetemp.header;
+        odom.child_frame_id = "imu";
+        odom.pose = output.pose.pose;
+        const Eigen::Matrix3d r = state->_imu->Rot();
+        const Eigen::Vector3d v = r * state->_imu->vel();
+        odom.twist.twist.linear.x = v.x();
+        odom.twist.twist.linear.y = v.y();
+        odom.twist.twist.linear.z = v.z();
+        odom.twist.twist.angular.x = w.x();
+        odom.twist.twist.angular.y = w.y();
+        odom.twist.twist.angular.z = w.z();
+        const Eigen::Matrix3d velocity_cov = r * StateHelper::get_marginal_covariance(state, {state->_imu->v()}) * r.transpose();
+        for (int k = 0; k < 3; ++k) {
+          for (int j = 0; j < 3; ++j) odom.twist.covariance[k * 6 + j] = velocity_cov(k, j);
+          odom.twist.covariance[(k + 3) * 6 + k + 3] = angular_variance;
+        }
+      } else {
+        RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000, OV_CONSOLE_TEXT("ordered: odometry unavailable: no bracketing gyro sample",
+            "【里程计】缺少覆盖当前时刻的陀螺仪样本，暂不能输出里程计。"));
+      }
+    }
+    if (last_path_sample < 0 || timestamp_inI - last_path_sample >= 0.25) {
+      last_path_sample = timestamp_inI;
+      if (live_path.size() == 256) live_path.pop_front();
+      live_path.push_back(posetemp);
+      if (pub_pathimu->get_subscription_count() > 0) {
+        output.path.header = posetemp.header;
+        output.path.poses.assign(live_path.begin(), live_path.end());
+      }
+    }
+    {
+      std::unique_lock<std::mutex> lock(pose_mutex);
+      if (pose_fifo.size() >= 128) {
+        lock.unlock();
+        std::lock_guard<std::mutex> sensor_lock(camera_queue_mtx);
+        return ordered_fault("pose publication FIFO full");
+      }
+      pose_fifo.push_back(std::move(output));
+      pose_peak = std::max(pose_peak, pose_fifo.size());
+    }
+    if (auto *row = Perf::current()) row->pose_stamp_ns = rclcpp::Time(posetemp.header.stamp).nanoseconds();
+    pose_ready.notify_one();
     return;
   }
+  pub_poseimu->publish(poseIinM);
   poses_imu.push_back(posetemp);
 
   // Create our path (imu)
@@ -823,7 +1346,10 @@ void ROS2Visualizer::publish_state() {
   for (size_t i = 0; i < poses_imu.size(); i += std::floor((double)poses_imu.size() / 16384.0) + 1) {
     arrIMU.poses.push_back(poses_imu.at(i));
   }
-  pub_pathimu->publish(arrIMU);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    pub_pathimu->publish(arrIMU);
+  }
 }
 
 void ROS2Visualizer::publish_images() {
@@ -851,7 +1377,10 @@ void ROS2Visualizer::publish_images() {
   sensor_msgs::msg::Image::SharedPtr exl_msg = cv_bridge::CvImage(header, "bgr8", img_history).toImageMsg();
 
   // Publish
-  it_pub_tracks.publish(exl_msg);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    it_pub_tracks.publish(exl_msg);
+  }
 }
 
 void ROS2Visualizer::publish_features() {
@@ -864,17 +1393,26 @@ void ROS2Visualizer::publish_features() {
   // Get our good MSCKF features
   std::vector<Eigen::Vector3d> feats_msckf = _app->get_good_features_MSCKF();
   sensor_msgs::msg::PointCloud2 cloud = ROSVisualizerHelper::get_ros_pointcloud(_node, feats_msckf);
-  pub_points_msckf->publish(cloud);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    pub_points_msckf->publish(cloud);
+  }
 
   // Get our good SLAM features
   std::vector<Eigen::Vector3d> feats_slam = _app->get_features_SLAM();
   sensor_msgs::msg::PointCloud2 cloud_SLAM = ROSVisualizerHelper::get_ros_pointcloud(_node, feats_slam);
-  pub_points_slam->publish(cloud_SLAM);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    pub_points_slam->publish(cloud_SLAM);
+  }
 
   // Get our good ARUCO features
   std::vector<Eigen::Vector3d> feats_aruco = _app->get_features_ARUCO();
   sensor_msgs::msg::PointCloud2 cloud_ARUCO = ROSVisualizerHelper::get_ros_pointcloud(_node, feats_aruco);
-  pub_points_aruco->publish(cloud_ARUCO);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    pub_points_aruco->publish(cloud_ARUCO);
+  }
 
   // Skip the rest of we are not doing simulation
   if (_sim == nullptr)
@@ -883,7 +1421,10 @@ void ROS2Visualizer::publish_features() {
   // Get our good SIMULATION features
   std::vector<Eigen::Vector3d> feats_sim = _sim->get_map_vec();
   sensor_msgs::msg::PointCloud2 cloud_SIM = ROSVisualizerHelper::get_ros_pointcloud(_node, feats_sim);
-  pub_points_sim->publish(cloud_SIM);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    pub_points_sim->publish(cloud_SIM);
+  }
 }
 
 void ROS2Visualizer::publish_groundtruth() {
@@ -923,7 +1464,10 @@ void ROS2Visualizer::publish_groundtruth() {
   poseIinM.pose.position.x = state_gt(5, 0);
   poseIinM.pose.position.y = state_gt(6, 0);
   poseIinM.pose.position.z = state_gt(7, 0);
-  pub_posegt->publish(poseIinM);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    pub_posegt->publish(poseIinM);
+  }
 
   // Append to our pose vector
   poses_gt.push_back(poseIinM);
@@ -937,7 +1481,10 @@ void ROS2Visualizer::publish_groundtruth() {
   for (size_t i = 0; i < poses_gt.size(); i += std::floor((double)poses_gt.size() / 16384.0) + 1) {
     arrIMU.poses.push_back(poses_gt.at(i));
   }
-  pub_pathgt->publish(arrIMU);
+  {
+    ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+    pub_pathgt->publish(arrIMU);
+  }
 
   // Publish our transform on TF
   geometry_msgs::msg::TransformStamped trans;
@@ -952,7 +1499,10 @@ void ROS2Visualizer::publish_groundtruth() {
   trans.transform.translation.y = state_gt(6, 0);
   trans.transform.translation.z = state_gt(7, 0);
   if (publish_global2imu_tf) {
-    mTfBr->sendTransform(trans);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      mTfBr->sendTransform(trans);
+    }
   }
 
   //==========================================================================
@@ -1050,7 +1600,10 @@ void ROS2Visualizer::publish_loopclosure_information() {
     odometry_pose.pose.pose.orientation.y = _app->get_state()->_clones_IMU.at(active_tracks_time1)->quat()(1);
     odometry_pose.pose.pose.orientation.z = _app->get_state()->_clones_IMU.at(active_tracks_time1)->quat()(2);
     odometry_pose.pose.pose.orientation.w = _app->get_state()->_clones_IMU.at(active_tracks_time1)->quat()(3);
-    pub_loop_pose->publish(odometry_pose);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      pub_loop_pose->publish(odometry_pose);
+    }
 
     // PUBLISH IMU TO CAMERA0 EXTRINSIC
     // need to flip the transform to the IMU frame
@@ -1066,7 +1619,10 @@ void ROS2Visualizer::publish_loopclosure_information() {
     odometry_calib.pose.pose.orientation.y = q_ItoC(1);
     odometry_calib.pose.pose.orientation.z = q_ItoC(2);
     odometry_calib.pose.pose.orientation.w = q_ItoC(3);
-    pub_loop_extrinsic->publish(odometry_calib);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      pub_loop_extrinsic->publish(odometry_calib);
+    }
 
     // PUBLISH CAMERA0 INTRINSICS
     bool is_fisheye = (std::dynamic_pointer_cast<ov_core::CamEqui>(_app->get_params().camera_intrinsics.at(0)) != nullptr);
@@ -1077,7 +1633,10 @@ void ROS2Visualizer::publish_loopclosure_information() {
     Eigen::VectorXd cparams = _app->get_state()->_cam_intrinsics.at(0)->value();
     cameraparams.d = {cparams(4), cparams(5), cparams(6), cparams(7)};
     cameraparams.k = {cparams(0), 0, cparams(2), 0, cparams(1), cparams(3), 0, 0, 1};
-    pub_loop_intrinsics->publish(cameraparams);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      pub_loop_intrinsics->publish(cameraparams);
+    }
   }
 
   //======================================================
@@ -1116,7 +1675,10 @@ void ROS2Visualizer::publish_loopclosure_information() {
       p_2d.values.push_back(featid);
       point_cloud.channels.push_back(p_2d);
     }
-    pub_loop_point->publish(point_cloud);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      pub_loop_point->publish(point_cloud);
+    }
   }
 
   //======================================================
@@ -1173,10 +1735,16 @@ void ROS2Visualizer::publish_loopclosure_information() {
     header.frame_id = "cam0";
     sensor_msgs::msg::Image::SharedPtr exl_msg1 =
         cv_bridge::CvImage(header, sensor_msgs::image_encodings::TYPE_16UC1, depthmap).toImageMsg();
-    it_pub_loop_img_depth.publish(exl_msg1);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      it_pub_loop_img_depth.publish(exl_msg1);
+    }
     header.stamp = _node->now();
     header.frame_id = "cam0";
     sensor_msgs::msg::Image::SharedPtr exl_msg2 = cv_bridge::CvImage(header, "bgr8", depthmap_viz).toImageMsg();
-    it_pub_loop_img_depth_color.publish(exl_msg2);
+    {
+      ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
+      it_pub_loop_img_depth_color.publish(exl_msg2);
+    }
   }
 }

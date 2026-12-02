@@ -46,6 +46,7 @@
 #include <tf2_ros/transform_broadcaster.h>
 
 #include "utils/sensor_data.h"
+#include "utils/FramePerformance.h"
 #include <condition_variable>
 #include <thread>
 #include <atomic>
@@ -61,6 +62,7 @@
 namespace ov_core {
 class YamlParser;
 struct CameraData;
+struct PreparedKltFrame;
 struct ImuData;
 } // namespace ov_core
 
@@ -201,13 +203,84 @@ protected:
   std::mutex camera_queue_mtx;
 
   // Opt-in single estimator owner. The ROS callbacks only enqueue measurements.
+  // The fault recorder holds references to the estimator's already-owned mono images.
+  struct IncidentPair {
+    int64_t left_ns, right_ns;
+    cv::Mat left, right;
+  };
+  std::deque<IncidentPair> incident_pairs;
+  std::deque<ov_core::ImuData> incident_imu;
+  std::string incident_dir, incident_reason;
+  void write_incident();
   void ordered_loop();
   void ordered_fault(const char *reason); // caller holds camera_queue_mtx
-  bool ordered = false, ordered_stop = false;
-  std::thread ordered_worker;
+  bool ordered = false;
+  std::atomic<bool> ordered_stop{false}; // also read before converting stereo images
+  enum class WorkerPhase { Waiting, FeedingImu, Estimating, Publishing, Diagnostics };
+  // Atomic pair (steady-clock microseconds, phase) sampled only on a fault.
+  std::atomic<uint64_t> worker_progress{0};
+  void mark_worker_phase(WorkerPhase phase);
+  rclcpp::CallbackGroup::SharedPtr imu_rx_group;
+  std::thread ordered_worker, preparation_worker;
+  // Snapshots are produced by the estimator. Only the output worker calls DDS for
+  // ordered pose, path, odometry and calibration/body TF.
+  struct PoseOutput {
+    geometry_msgs::msg::PoseWithCovarianceStamped pose;
+    nav_msgs::msg::Path path;
+    std::unique_ptr<nav_msgs::msg::Odometry> odom;
+    std::vector<geometry_msgs::msg::TransformStamped> transforms;
+  };
+  std::thread pose_worker;
+  std::mutex pose_mutex;
+  std::condition_variable pose_ready;
+  std::deque<PoseOutput> pose_fifo;
+  std::ofstream pose_profile;
+  bool pose_done = false;
+  size_t pose_peak = 0, pose_sent = 0;
+  void pose_output_loop();
+  void prepare_loop();
+  bool pipeline_preparation = false;
+  std::condition_variable prepare_ready;
+  std::unique_ptr<ov_core::PreparedKltFrame> prepared_front;
+  ov_core::FramePerformance prepared_timing;
   std::condition_variable ready;
+  using Perf = ov_core::FramePerformance;
+  std::ofstream performance_file, stage_file;
+  // Protected by camera_queue_mtx. Callback statistics cover the interval between dequeues.
+  std::deque<Perf::Time> imu_arrivals;
+  Perf::Time last_imu_start{};
+  double max_imu_callback_ms = 0, max_imu_interarrival_ms = 0;
+  size_t imu_callbacks = 0;
+  void finish_imu_callback(Perf::Time start);
+  // The two image subscriptions share the default mutually exclusive callback group.
+  struct EyeInputStats {
+    int64_t first_ns = 0, last_ns = 0, max_gap_ns = 0;
+    size_t messages = 0, long_gaps = 0;
+    // Diagnostic only; bounded independently of the estimator image FIFO.
+    std::deque<std::pair<int64_t, Perf::Time>> receipts;
+  };
+  EyeInputStats eye_input[2];
+  cv::Mat unmasked_eye[2];
+  bool profile_enabled = false;
+  std::deque<Perf> pending_profile; // one per queued stereo pair, guarded by camera_queue_mtx
+  struct DiagnosticJob {
+    Perf row;
+    size_t number, trail_points, skips;
+    double est, viz, backlog;
+    std::string console;
+  };
+  std::thread diagnostics_worker;
+  std::mutex diagnostics_mtx;
+  std::condition_variable diagnostics_ready;
+  std::deque<DiagnosticJob> diagnostics_queue;
+  bool diagnostics_done = false;
+  size_t diagnostics_dropped = 0;
+  size_t console_write_failures = 0; // writer only; inspected after join
+  void diagnostics_loop();
   std::deque<ov_core::ImuData> imu_queue;
-  double fixed_offset = 0, newest_imu = -1, newest_cam = -1;
+  // Next exposure coverage, guarded by camera_queue_mtx after startup.
+  double ordered_state_imu_time = -1; // Estimator thread only: propagation endpoint of the current exposure.
+  double coverage_offset = 0, newest_imu = -1, newest_cam = -1;
   size_t imu_count = 0, cam_count = 0, frames_done = 0, imu_fed = 0, max_depth = 0, overload_skips = 0;
   double largest_imu_gap = 0, cam_tokens = 3, prev_pair_time = -1;
   size_t rate_skips = 0, skew_skips = 0;
@@ -216,6 +289,9 @@ protected:
   std::map<int, double> camera_last_timestamp;
 
   // Last timestamp we visualized at
+  // Only the ordered worker reads/writes these after a completed camera update.
+  bool ordered_pose_started = false;
+  bool ordered_pose_current = false;
   double last_visualization_timestamp = 0;
   double last_visualization_timestamp_image = 0;
 

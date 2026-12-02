@@ -19,6 +19,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "utils/ConsoleLanguage.h"
+#include <cstdio>
 #include <memory>
 
 #include "core/VioManager.h"
@@ -30,6 +32,7 @@
 #include <ros/ros.h>
 #elif ROS_AVAILABLE == 2
 #include "ros/ROS2Visualizer.h"
+#include "ros/OrderedConsole.h"
 #include <rclcpp/rclcpp.hpp>
 #endif
 
@@ -37,6 +40,9 @@ using namespace ov_msckf;
 
 // Main function
 int main(int argc, char **argv) {
+  // With stdout and ROS stderr redirected to one file, a buffered block can
+  // end midway through a UTF-8 character. Flush whole console lines instead.
+  if (ov_core::chinese_console()) std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
   // Destroy node handles before process-global middleware objects are torn down.
   std::shared_ptr<VioManager> sys;
@@ -65,6 +71,9 @@ int main(int argc, char **argv) {
   options.automatically_declare_parameters_from_overrides(true);
   auto node = std::make_shared<rclcpp::Node>("run_subscribe_msckf", options);
   node->get_parameter<std::string>("config_path", config_path);
+  bool ordered = false;
+  node->get_parameter_or("ordered_stereo", ordered, false);
+  if (ordered) configure_ordered_console();
 #endif
 
   // Load the config
@@ -85,11 +94,9 @@ int main(int argc, char **argv) {
   params.print_and_load(parser);
   params.use_multi_threading_subs = true;
 #if ROS_AVAILABLE == 2
-  bool ordered = false;
-  node->get_parameter_or("ordered_stereo", ordered, false);
   if (ordered) {
-    if (params.state_options.num_cameras != 2 || params.state_options.do_calib_camera_timeoffset)
-      throw std::invalid_argument("ordered_stereo requires two cameras and fixed camera time offset");
+    if (params.state_options.num_cameras != 2)
+      throw std::invalid_argument("ordered_stereo requires two cameras");
     params.use_multi_threading_subs = false; // init must finish on the single estimator worker
     params.use_multi_threading_pubs = false;
   }
@@ -106,7 +113,8 @@ int main(int argc, char **argv) {
 
   // Ensure we read in all parameters required
   if (!parser->successful()) {
-    PRINT_ERROR(RED "unable to parse all parameters, please fix\n" RESET);
+    PRINT_ERROR(OV_CONSOLE_TEXT(RED "unable to parse all parameters, please fix\n" RESET,
+                                RED "配置参数未能全部读取，请检查配置。\n" RESET));
     std::exit(EXIT_FAILURE);
   }
 
@@ -119,7 +127,12 @@ int main(int argc, char **argv) {
   ros::waitForShutdown();
 #elif ROS_AVAILABLE == 2
   if (ordered) {
-    rclcpp::spin(node); // callbacks enqueue; the worker owns the estimator
+    // Stereo callbacks share their mutually-exclusive group; PX4 IMU has its
+    // own serial group so expensive image transport cannot block it. Neither
+    // group updates the filter: ordered_worker remains its sole owner.
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions{}, 2);
+    executor.add_node(node);
+    executor.spin();
   } else {
     rclcpp::executors::MultiThreadedExecutor executor;
     executor.add_node(node);
