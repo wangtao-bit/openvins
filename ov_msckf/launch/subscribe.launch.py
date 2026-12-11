@@ -8,7 +8,7 @@ import os
 import sys
 
 launch_args = [
-    DeclareLaunchArgument(name="use_px4_imu", default_value="false", description="Read PX4 SensorCombined directly from /fmu/out/sensor_combined"),
+    DeclareLaunchArgument(name="use_px4_imu", default_value="true", description="Read PX4 SensorCombined directly from /fmu/out/sensor_combined"),
     DeclareLaunchArgument(name="namespace", default_value="ov_msckf", description="namespace"),
     DeclareLaunchArgument(
         name="ov_enable", default_value="true", description="enable OpenVINS node"
@@ -18,8 +18,8 @@ launch_args = [
     ),
     DeclareLaunchArgument(
         name="config",
-        default_value="euroc_mav",
-        description="euroc_mav, tum_vi, rpng_aruco...",
+        default_value="x5_fc_rt",
+        description="X5 configuration directory",
     ),
     DeclareLaunchArgument(
         name="config_path",
@@ -83,6 +83,7 @@ def launch_setup(context):
         output='screen',
         parameters=[
             {"use_px4_imu": LaunchConfiguration("use_px4_imu")},
+            {"ordered_stereo": True},
             {"verbosity": LaunchConfiguration("verbosity")},
             {"use_stereo": LaunchConfiguration("use_stereo")},
             {"max_cameras": LaunchConfiguration("max_cameras")},

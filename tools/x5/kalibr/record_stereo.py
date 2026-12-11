@@ -28,12 +28,18 @@ def capture_pairs(folder, start, duration, min_interval_ns=250_000_000, joint=Fa
 
     def write_pair(pair):
         for directory, (stamp, msg) in zip(directories, pair):
-            if (msg.width, msg.height, msg.encoding) != (1280, 640, 'bgr8'):
-                raise ValueError('Unexpected camera geometry or encoding')
-            bgr = np.ndarray((msg.height, msg.width, 3), np.uint8, msg.data, strides=(msg.step, 3, 1))
+            if (msg.width, msg.height) != (1280, 640):
+                raise ValueError(f'Unexpected camera geometry: {msg.width}x{msg.height}')
+            if msg.encoding in ('mono8', '8UC1'):
+                gray = np.ndarray((msg.height, msg.width), np.uint8, msg.data, strides=(msg.step, 1))
+            elif msg.encoding == 'bgr8':
+                bgr = np.ndarray((msg.height, msg.width, 3), np.uint8, msg.data, strides=(msg.step, 3, 1))
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            else:
+                raise ValueError(f'Unexpected camera encoding: {msg.encoding}')
             ext = 'bmp' if joint else 'png'
             options = [] if joint else [cv2.IMWRITE_PNG_COMPRESSION, 1]
-            if not cv2.imwrite(str(directory / f'{stamp}.{ext}'), cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), options):
+            if not cv2.imwrite(str(directory / f'{stamp}.{ext}'), gray, options):
                 raise OSError('Could not save stereo pair')
 
     def receive(index, msg):

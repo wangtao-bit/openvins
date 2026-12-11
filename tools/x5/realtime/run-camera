@@ -5,4 +5,4 @@ source /opt/tros/humble/setup.bash
 export ROS_DOMAIN_ID=0
 export AMENT_PREFIX_PATH="$PWD/install:$AMENT_PREFIX_PATH"
 export LD_LIBRARY_PATH="$PWD/install/lib:$LD_LIBRARY_PATH"
-exec ros2 launch mipi_cam mipi_cam_dual_channel.launch.py dual_combine:=0 mipi_image_width:=1280 mipi_image_height:=640 mipi_camera_calibration_file_path:=default mipi_rotation:=270.0 mipi_out_format:=gray mipi_frame_ts_type:=realtime mipi_lpwm_enable:=True mipi_image_framerate:=30.0
+exec ros2 launch mipi_cam mipi_cam_dual_channel.launch.py dual_combine:=0 mipi_image_width:=1280 mipi_image_height:=640 mipi_camera_calibration_file_path:=default mipi_rotation:=90.0 mipi_out_format:=gray mipi_frame_ts_type:=realtime mipi_lpwm_enable:=True mipi_image_framerate:=30.0
