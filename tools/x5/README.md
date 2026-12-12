@@ -22,9 +22,11 @@ X5 交叉编译使用板上 `~/uav-usb-dds/install` 的 `px4_msgs`。已有旧 s
 ./tools/x5/deploy.sh      # 可选：上传到新的 ~/openvins-releases/x5-XXXXXXXX/
 ```
 
-产物在 `$X5_WORK/bundle-x5-live`（默认 `~/.cache/openvins-x5/bundle-x5-live`）。部署只创建新目录，不会启动节点。启动时使用新发布目录中的 `run-live`，操作见[前台启动说明](FOREGROUND.md)。相机服务已在运行时不要重复执行 `run-camera`。
+产物在 `$X5_WORK/bundle-x5-live`（默认 `~/.cache/openvins-x5/bundle-x5-live`）。部署只创建新目录，不会启动节点。切换版本时先停止原有服务，再在 X5 上执行新发布目录中的 `start-bench`。操作见[后台启动、停止与轨迹回放](FOREGROUND.md)，将示例中的发布目录替换为本次部署路径。
 
 唯一实机配置是 `config/x5_fc_rt`，适配 1280×640 灰度双目、旋转参数 90° 和 PX4 FRD IMU。相机–IMU 外参来自 `imucam-20261211-204321`。板端联合录制入口为 `/home/sunrise/x5-kalibr/record_joint.py`，对应的三份 Python 源码在 `tools/x5/kalibr/`。
+
+重新录制、求解或部署外参时，见 [X5 双目相机与 PX4 IMU 外参标定](../X5_IMU_CAMERA_CALIBRATION.md)。
 
 ## 重复回位测试
 

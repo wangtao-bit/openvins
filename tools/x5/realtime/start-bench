@@ -2,9 +2,64 @@
 # Start read-only sensor links + the estimator (no PX4 input commands).
 set -eo pipefail
 r=$(cd -- "$(dirname -- "$0")" && pwd)
+camera=x5-stereo-camera.service
+runtime=${XDG_RUNTIME_DIR:-/tmp}
+exec 8>"$runtime/openvins-x5-bench-${UID}.lock"
+flock -n 8 || { echo '已有启动检查在进行。' >&2; exit 1; }
 if systemctl --user is-active --quiet x5-openvins.service; then echo '先停旧版：systemctl --user stop x5-openvins.service' >&2; exit 1; fi
+if systemctl --user is-active --quiet x5-openvins-rt.service; then echo '后台定位已在运行，未重启相机。'; exit 0; fi
+exec 9>"$runtime/openvins-x5-rt-${UID}.lock"
+flock -n 9 || { echo '前台定位已在运行，未重启相机。' >&2; exit 1; }
 [[ -c /dev/serial/by-id/usb-3D_Robotics_PX4_FMU_v5.x_0-if00 ]] || { echo '未找到 PX4 USB 串口' >&2; exit 1; }
-systemctl --user is-active --quiet x5-px4-dds-agent.service || systemd-run --user --unit=x5-px4-dds-agent --collect "$HOME/uav-usb-dds/start-agent"
-systemctl --user start x5-stereo-camera.service
-systemctl --user is-active --quiet x5-openvins-rt.service || systemd-run --user --unit=x5-openvins-rt --collect --property=KillSignal=SIGINT "$r/run-live"
+source "$r/env.bash"
+export ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 OPENBLAS_NUM_THREADS=1
+
+agent=x5-px4-dds-agent.service
+started_agent=0
+started_camera=0
+cleanup() {
+  if (( started_camera )); then systemctl --user stop "$camera" || true; fi
+  if (( started_agent )); then systemctl --user stop "$agent" || true; fi
+}
+trap cleanup EXIT
+# Give the IMU link time to connect during camera startup (64-pair startup FIFO).
+if ! systemctl --user is-active --quiet "$agent"; then
+  systemd-run --user --unit=x5-px4-dds-agent --collect "$HOME/uav-usb-dds/start-agent"
+  started_agent=1
+fi
+echo '正在检查双目，请保持 SSH 连接直到启动完成。'
+for attempt in 1 2 3; do
+  echo "双目检查 $attempt/3（最多等图 20 秒）"
+  if ! systemctl --user is-active --quiet "$camera"; then
+    if pgrep -x mipi_cam >/dev/null; then echo '已有前台相机进程，请先停止再启动。' >&2; exit 1; fi
+    started_camera=1
+  fi
+  since=$(date '+%Y-%m-%d %H:%M:%S')
+  if { (( !started_camera )) || systemctl --user start "$camera"; } &&
+      timeout -k 2 25 /usr/bin/python3 "$r/check_stereo.py" &&
+      systemctl --user is-active --quiet "$camera"; then
+    break
+  fi
+  echo "第 $attempt 次双目检查失败，未启动定位。" >&2
+  journalctl --user -b -u "$camera" --since "$since" --no-pager -o cat \
+    | grep -Ei 'ret -|\[error\]|failed|failure' | head -n 4 >&2 || true
+  if (( attempt == 3 )); then
+    echo '请检查相机日志：journalctl --user -b -u x5-stereo-camera -n 80 -o cat' >&2
+    exit 1
+  fi
+  if (( started_camera )); then
+    systemctl --user stop "$camera"
+    started_camera=0
+    echo '2 秒后重新启动相机。'
+  else
+    echo '保留原有相机服务，2 秒后重新检查。'
+  fi
+  sleep 2
+done
+
+systemctl --user is-active --quiet "$agent" || { echo 'IMU 代理已退出，未启动定位。' >&2; exit 1; }
+systemctl --user is-active --quiet "$camera" || { echo '相机已退出，未启动定位。' >&2; exit 1; }
+exec 9>&-
+systemd-run --user --unit=x5-openvins-rt --collect --property=KillSignal=SIGINT "$r/run-live"
+trap - EXIT
 echo '查看本次节点日志：journalctl --user -b -u x5-openvins-rt -n 50 -f -o cat'

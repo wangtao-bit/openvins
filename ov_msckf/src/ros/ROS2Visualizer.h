@@ -34,6 +34,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
 #include <sensor_msgs/msg/point_cloud.hpp>
@@ -48,6 +49,7 @@
 #include "utils/sensor_data.h"
 #include "utils/FramePerformance.h"
 #include "core/DriftTrace.h"
+#include <array>
 #include <condition_variable>
 #include <thread>
 #include <atomic>
@@ -69,6 +71,7 @@ struct ImuData;
 
 namespace ov_msckf {
 
+struct TrackPreview;
 class VioManager;
 class Simulator;
 
@@ -223,21 +226,33 @@ protected:
   void mark_worker_phase(WorkerPhase phase);
   rclcpp::CallbackGroup::SharedPtr imu_rx_group;
   std::thread ordered_worker, preparation_worker;
-  // Snapshots are produced by the estimator. Only the output worker calls DDS for
-  // ordered pose, path, odometry and calibration/body TF.
+  void preview_loop();
+  std::thread preview_worker;
+  std::atomic<bool> preview_requested{false};
+  std::mutex preview_mutex;
+  std::condition_variable preview_ready;
+  std::unique_ptr<TrackPreview> preview_frame;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr preview_raw;
+  rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr preview_jpeg;
+  // Only the output worker queries DDS. The estimator snapshots requested data
+  // while it owns the state, never sharing mutable tracks with the publisher.
+  enum OutputInterest : unsigned { Odom = 1, Path = 2, Msckf = 4, Slam = 8, Aruco = 16, Sim = 32 };
+  std::atomic<unsigned> output_interest{0};
   struct PoseOutput {
     geometry_msgs::msg::PoseWithCovarianceStamped pose;
     nav_msgs::msg::Path path;
     std::unique_ptr<nav_msgs::msg::Odometry> odom;
     std::vector<geometry_msgs::msg::TransformStamped> transforms;
+    unsigned interest = 0;
+    std::vector<Eigen::Vector3d> msckf, slam, aruco, sim;
   };
   std::thread pose_worker;
   std::mutex pose_mutex;
   std::condition_variable pose_ready;
-  std::deque<PoseOutput> pose_fifo;
+  std::unique_ptr<PoseOutput> pending_pose;
   std::ofstream pose_profile;
   bool pose_done = false;
-  size_t pose_peak = 0, pose_sent = 0;
+  size_t pose_replaced = 0, pose_sent = 0, output_errors = 0;
   void pose_output_loop();
   void prepare_loop();
   bool pipeline_preparation = false;
@@ -264,6 +279,9 @@ protected:
   cv::Mat unmasked_eye[2];
   bool profile_enabled = false, drift_enabled = false;
   std::ofstream drift_file, drift_log;
+  std::ofstream trajectory_file;
+  // Estimator thread only. Valid when the current row has a pose timestamp.
+  std::array<double, 7> ordered_pose_values{};
   std::deque<Perf> pending_profile; // one per queued stereo pair, guarded by camera_queue_mtx
   struct DiagnosticJob {
     Perf row;
@@ -271,6 +289,7 @@ protected:
     double est, viz, backlog;
     std::string console;
     std::unique_ptr<DriftTrace> drift;
+    std::array<double, 7> pose_values;
   };
   std::thread diagnostics_worker;
   std::mutex diagnostics_mtx;

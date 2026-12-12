@@ -133,6 +133,12 @@ public:
    */
   void change_feat_id(size_t id_old, size_t id_new);
 
+  /// Reference-counted, read-only images in the same pixel coordinates as get_last_obs().
+  std::map<size_t, cv::Mat> get_last_images() {
+    std::lock_guard<std::mutex> lock(mtx_last_vars);
+    return img_last;
+  }
+
   /// Getter method for active features in the last frame (observations per camera)
   std::unordered_map<size_t, std::vector<cv::KeyPoint>> get_last_obs() {
     std::lock_guard<std::mutex> lckv(mtx_last_vars);

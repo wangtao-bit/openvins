@@ -73,8 +73,13 @@ ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node, std::shared_p
   PRINT_DEBUG("Publishing: %s\n", pub_points_sim->get_topic_name());
 
   // Our tracking image
-  it_pub_tracks = it.advertise("trackhist", 2);
-  PRINT_DEBUG("Publishing: %s\n", it_pub_tracks.getTopic().c_str());
+  _node->get_parameter_or("ordered_stereo", ordered, false);
+  if (ordered) {
+    preview_raw = node->create_publisher<sensor_msgs::msg::Image>("trackhist", 1);
+    preview_jpeg = node->create_publisher<sensor_msgs::msg::CompressedImage>("trackhist/compressed", rclcpp::SensorDataQoS().keep_last(1));
+  } else {
+    it_pub_tracks = it.advertise("trackhist", 2);
+  }
 
   // Groundtruth publishers
   pub_posegt = node->create_publisher<geometry_msgs::msg::PoseStamped>("posegt", 2);
@@ -175,7 +180,6 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
   // We need a valid parser
   assert(parser != nullptr);
 
-  _node->get_parameter_or("ordered_stereo", ordered, false);
   if (ordered) _node->get_parameter_or("incident_dir", incident_dir, std::string{});
   bool use_px4_imu = false;
   _node->get_parameter_or("use_px4_imu", use_px4_imu, false);
@@ -240,6 +244,13 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
       if (!pose_profile) throw std::runtime_error("cannot open pose publication profile for " + filename);
       pose_profile << "pose_stamp_ns,begin_mono_s,pose_end_mono_s,path_end_mono_s\n" << std::setprecision(17);
       profile_enabled = true;
+      std::string trajectory_path;
+      _node->get_parameter_or("trajectory_path", trajectory_path, std::string());
+      if (!trajectory_path.empty()) {
+        trajectory_file.open(trajectory_path, std::ios::binary);
+        trajectory_file.write("OVTRAJ01", 8).flush();
+        if (!trajectory_file) throw std::runtime_error("无法创建轨迹文件：" + trajectory_path);
+      }
       performance_file.precision(17);
       Perf::header(performance_file);
       const char *flag = std::getenv("OV_DRIFT_TRACE");
@@ -259,6 +270,7 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     if (pipeline_preparation) preparation_worker = std::thread(&ROS2Visualizer::prepare_loop, this);
     pose_worker = std::thread(&ROS2Visualizer::pose_output_loop, this);
     ordered_worker = std::thread(&ROS2Visualizer::ordered_loop, this);
+    preview_worker = std::thread(&ROS2Visualizer::preview_loop, this);
   }
 
   // Logic for sync stereo subscriber
@@ -348,7 +360,7 @@ void ROS2Visualizer::visualize() {
   // rT0_1 = boost::posix_time::microsec_clock::local_time();
 
   // publish current image (only if not multi-threaded)
-  if (!_app->get_params().use_multi_threading_pubs)
+  if (!ordered && !_app->get_params().use_multi_threading_pubs)
     publish_images();
 
   // Return if we have not inited
@@ -364,8 +376,8 @@ void ROS2Visualizer::visualize() {
   // publish state
   publish_state();
 
-  // publish points
-  publish_features();
+  // Ordered mode sends points with the exposure snapshot on the output worker.
+  if (!ordered) publish_features();
 
   // Publish gt if we have it
   publish_groundtruth();
@@ -873,14 +885,12 @@ void ROS2Visualizer::stop_ordered() {
   ready.notify_one();
   prepare_ready.notify_one();
   ordered_worker.join();
+  preview_ready.notify_one();
   {
     std::lock_guard<std::mutex> lock(pose_mutex);
     pose_done = true;
   }
   pose_ready.notify_one();
-  pose_worker.join();
-  RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("ordered: pose_sent=%zu pose_fifo_peak=%zu",
-            "【退出统计】已发送位姿=%zu 条，位姿发布队列峰值=%zu 条"), pose_sent, pose_peak);
   if (preparation_worker.joinable()) preparation_worker.join();
   {
     std::lock_guard<std::mutex> lock(diagnostics_mtx);
@@ -888,6 +898,16 @@ void ROS2Visualizer::stop_ordered() {
   }
   diagnostics_ready.notify_one();
   diagnostics_worker.join();
+  if (trajectory_file.is_open()) {
+    trajectory_file.close();
+    if (!trajectory_file || diagnostics_dropped)
+      RCLCPP_WARN(_node->get_logger(), "轨迹可能不完整，诊断队列丢弃=%zu 帧。", diagnostics_dropped);
+  }
+  // Flush the local recording before waiting on potentially slow DDS calls.
+  if (preview_worker.joinable()) preview_worker.join();
+  pose_worker.join();
+  RCLCPP_INFO(_node->get_logger(), OV_CONSOLE_TEXT("ordered: pose_sent=%zu live_replaced=%zu output_errors=%zu",
+            "【退出统计】已发送位姿=%zu 条，跳过过期实时帧=%zu 帧，发布异常=%zu 次"), pose_sent, pose_replaced, output_errors);
   if (drift_enabled) {
     drift_log << "【记录结束】诊断队列丢弃=" << diagnostics_dropped << " 帧\n";
     drift_file.close(); drift_log.close();
@@ -936,7 +956,6 @@ void ROS2Visualizer::ordered_fault(const char *reason) {
       {"stereo queue full; worker overloaded", "双目图像队列已满，估计线程处理不过来"},
       {"non-increasing calibrated camera to IMU time boundary", "校准后的相机到惯性时间边界未递增"},
       {"invalid calibrated camera to IMU time boundary", "校准后的相机到惯性时间边界无效"},
-      {"pose publication FIFO full", "位姿发布队列已满"},
     };
     for (const auto &r : reasons) if (std::strcmp(r.id, reason) == 0) { display_reason = r.text; break; }
   }
@@ -1008,6 +1027,20 @@ void ROS2Visualizer::diagnostics_loop() {
       diagnostics_ready.wait(lock, [&] { return diagnostics_done || !diagnostics_queue.empty(); });
       if (diagnostics_queue.empty()) return;
       batch.swap(diagnostics_queue);
+    }
+    // X5 little-endian: int64 IMU nanoseconds, then float64 x y z qx qy qz qw.
+    // Flush before terminal output; an interrupted session needs no file footer.
+    if (trajectory_file.is_open()) {
+      static_assert(sizeof(double) == 8, "OVTRAJ01 requires binary64");
+      for (const auto &job : batch) {
+        if (job.row.pose_stamp_ns < 0) continue;
+        trajectory_file.write(reinterpret_cast<const char *>(&job.row.pose_stamp_ns), 8);
+        trajectory_file.write(reinterpret_cast<const char *>(job.pose_values.data()), 7 * sizeof(double));
+      }
+      if (!trajectory_file.flush()) {
+        trajectory_file.close();
+        RCLCPP_ERROR(_node->get_logger(), "轨迹写入失败，已停止记录轨迹。请检查磁盘空间。");
+      }
     }
     for (const auto &job : batch) {
       if (!job.console.empty()) {
@@ -1205,6 +1238,13 @@ void ROS2Visualizer::ordered_loop() {
     ordered_pose_current = ordered_pose_started && _app->get_state()->_timestamp == cam.timestamp;
     ordered_state_imu_time = previous_end;
     visualize();
+    if (preview_requested.load(std::memory_order_relaxed)) {
+      std::unique_lock<std::mutex> lock(preview_mutex, std::try_to_lock);
+      if (lock && preview_requested.exchange(false)) {
+        preview_frame = std::make_unique<TrackPreview>(_app->snapshot_track_preview(std::llround(cam.timestamp * 1e9)));
+        preview_ready.notify_one();
+      }
+    }
     // Ordered pose, odometry and TF share the completed exposure snapshot.
     const auto finished = Clock::now();
     mark_worker_phase(WorkerPhase::Diagnostics);
@@ -1219,7 +1259,8 @@ void ROS2Visualizer::ordered_loop() {
       {
         std::lock_guard<std::mutex> lock(diagnostics_mtx);
         if (diagnostics_queue.size() < 512)
-          diagnostics_queue.push_back({std::move(row), frames_done, live_path.size(), overload_skips, max_est_ms, max_viz_ms, max_backlog_ms, std::move(console.text), std::move(drift)});
+          diagnostics_queue.push_back({std::move(row), frames_done, live_path.size(), overload_skips, max_est_ms, max_viz_ms,
+                                       max_backlog_ms, std::move(console.text), std::move(drift), ordered_pose_values});
         else
           ++diagnostics_dropped;
       }
@@ -1233,14 +1274,14 @@ void ROS2Visualizer::ordered_loop() {
 
 void ROS2Visualizer::pose_output_loop() {
   for (;;) {
-    PoseOutput output;
+    std::unique_ptr<PoseOutput> snapshot;
     {
       std::unique_lock<std::mutex> lock(pose_mutex);
-      pose_ready.wait(lock, [this] { return pose_done || !pose_fifo.empty(); });
-      if (pose_fifo.empty()) return;
-      output = std::move(pose_fifo.front());
-      pose_fifo.pop_front();
+      pose_ready.wait(lock, [this] { return pose_done || pending_pose; });
+      if (!pending_pose) return;
+      snapshot = std::move(pending_pose);
     }
+    const auto &output = *snapshot;
     try {
       const auto begin = Perf::Clock::now();
       pub_poseimu->publish(output.pose);
@@ -1255,10 +1296,27 @@ void ROS2Visualizer::pose_output_loop() {
         pose_profile << rclcpp::Time(output.pose.header.stamp).nanoseconds() << ',' << Seconds(begin.time_since_epoch()).count()
                      << ',' << Seconds(sent.time_since_epoch()).count() << ',' << Seconds(path_end.time_since_epoch()).count() << '\n';
       }
+      auto send_cloud = [&](const auto &pub, const auto &points) {
+        auto cloud = ROSVisualizerHelper::get_ros_pointcloud(_node, points);
+        cloud.header.stamp = output.pose.header.stamp;
+        pub->publish(cloud);
+      };
+      if (output.interest & Msckf) send_cloud(pub_points_msckf, output.msckf);
+      if (output.interest & Slam) send_cloud(pub_points_slam, output.slam);
+      if (output.interest & Aruco) send_cloud(pub_points_aruco, output.aruco);
+      if (output.interest & Sim) send_cloud(pub_points_sim, output.sim);
+      unsigned interest = 0;
+      if (pub_odomimu->get_subscription_count()) interest |= Odom;
+      if (pub_pathimu->get_subscription_count()) interest |= Path;
+      if (pub_points_msckf->get_subscription_count()) interest |= Msckf;
+      if (pub_points_slam->get_subscription_count()) interest |= Slam;
+      if (pub_points_aruco->get_subscription_count()) interest |= Aruco;
+      if (_sim && pub_points_sim->get_subscription_count()) interest |= Sim;
+      output_interest.store(interest, std::memory_order_relaxed);
     } catch (const std::exception &e) {
-      std::lock_guard<std::mutex> lock(camera_queue_mtx);
-      ordered_fault(e.what());
-      return;
+      ++output_errors;
+      RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000,
+                           OV_CONSOLE_TEXT("Live output failed: %s", "实时发布失败，继续板端定位：%s"), e.what());
     }
   }
 }
@@ -1301,7 +1359,19 @@ void ROS2Visualizer::publish_state() {
   posetemp.header = poseIinM.header;
   posetemp.pose = poseIinM.pose.pose;
   if (ordered) {
-    PoseOutput output;
+    if (auto *row = Perf::current()) {
+      row->pose_stamp_ns = rclcpp::Time(posetemp.header.stamp).nanoseconds();
+      const auto &p = posetemp.pose.position;
+      const auto &q = posetemp.pose.orientation;
+      ordered_pose_values = {p.x, p.y, p.z, q.x, q.y, q.z, q.w};
+    }
+    auto snapshot = std::make_unique<PoseOutput>();
+    auto &output = *snapshot;
+    output.interest = output_interest.load(std::memory_order_relaxed);
+    if (output.interest & Msckf) output.msckf = _app->get_good_features_MSCKF();
+    if (output.interest & Slam) output.slam = _app->get_features_SLAM();
+    if (output.interest & Aruco) output.aruco = _app->get_features_ARUCO();
+    if (output.interest & Sim) output.sim = _sim->get_map_vec();
     output.pose = std::move(poseIinM);
     // No DDS send and no forward extrapolation here. In particular, fed_until
     // is an IMU timestamp, not another camera time to shift by t_ItoC.
@@ -1324,7 +1394,7 @@ void ROS2Visualizer::publish_state() {
         output.transforms.push_back(std::move(tf));
       }
     }
-    if (pub_odomimu->get_subscription_count() > 0) {
+    if (output.interest & Odom) {
       Eigen::Vector3d w;
       double angular_variance;
       if (_app->get_propagator()->measured_angular_rate(state, timestamp_inI, w, angular_variance)) {
@@ -1355,22 +1425,17 @@ void ROS2Visualizer::publish_state() {
       last_path_sample = timestamp_inI;
       if (live_path.size() == 256) live_path.pop_front();
       live_path.push_back(posetemp);
-      if (pub_pathimu->get_subscription_count() > 0) {
+      if (output.interest & Path) {
         output.path.header = posetemp.header;
         output.path.poses.assign(live_path.begin(), live_path.end());
       }
     }
     {
-      std::unique_lock<std::mutex> lock(pose_mutex);
-      if (pose_fifo.size() >= 128) {
-        lock.unlock();
-        std::lock_guard<std::mutex> sensor_lock(camera_queue_mtx);
-        return ordered_fault("pose publication FIFO full");
-      }
-      pose_fifo.push_back(std::move(output));
-      pose_peak = std::max(pose_peak, pose_fifo.size());
+      // Replace stale live data, never drop a measurement or a local record.
+      std::lock_guard<std::mutex> lock(pose_mutex);
+      if (pending_pose) ++pose_replaced;
+      pending_pose.swap(snapshot);
     }
-    if (auto *row = Perf::current()) row->pose_stamp_ns = rclcpp::Time(posetemp.header.stamp).nanoseconds();
     pose_ready.notify_one();
     return;
   }
@@ -1389,6 +1454,91 @@ void ROS2Visualizer::publish_state() {
   {
     ov_core::FrameTimer transport(Perf::current(), &Perf::publish_ms);
     pub_pathimu->publish(arrIMU);
+  }
+}
+
+namespace {
+using FeaturePixels = std::unordered_map<size_t, cv::Point>;
+
+cv::Mat render_preview(const TrackPreview &frame, std::map<size_t, FeaturePixels> &previous) {
+  std::vector<cv::Mat> views;
+  int width = 0, height = 0;
+  for (const auto &eye : frame.images) {
+    const auto id = eye.first;
+    const cv::Mat &image = eye.second;
+    if (image.empty()) continue;
+    const double scale = std::min(1.0, 480.0 / image.cols);
+    cv::Mat small, view;
+    cv::resize(image, small, {}, scale, scale, cv::INTER_AREA);
+    cv::cvtColor(small, view, cv::COLOR_GRAY2BGR);
+    const auto &points = frame.points.at(id);
+    const auto &ids = frame.ids.at(id);
+    auto &last = previous[id];
+    FeaturePixels current;
+    for (size_t i = 0; i < points.size(); ++i) {
+      const cv::Point pos = points[i].pt * scale;
+      const auto feature = ids.at(i);
+      auto old = last.find(feature);
+      if (old != last.end()) cv::line(view, old->second, pos, {0, 200, 255}, 1);
+      cv::circle(view, pos, 2, {0, 255, 0}, -1);
+      current.emplace(feature, pos);
+    }
+    last = std::move(current);
+    if (!frame.overlay.empty()) cv::putText(view, frame.overlay, {5, 18}, cv::FONT_HERSHEY_SIMPLEX, 0.5, {0, 0, 255}, 1);
+    views.push_back(view);
+    width += view.cols;
+    height = std::max(height, view.rows);
+  }
+  cv::Mat mosaic = cv::Mat::zeros(height, width, CV_8UC3);
+  int x = 0;
+  for (const auto &eye : views) {
+    eye.copyTo(mosaic(cv::Rect(x, 0, eye.cols, eye.rows)));
+    x += eye.cols;
+  }
+  return mosaic;
+}
+} // namespace
+
+void ROS2Visualizer::preview_loop() {
+  using Clock = std::chrono::steady_clock;
+  std::map<size_t, FeaturePixels> previous;
+  int64_t last_stamp = 0;
+  while (!ordered_stop) {
+    const auto next = Clock::now() + std::chrono::milliseconds(100);
+    try {
+      const bool jpeg = preview_jpeg->get_subscription_count() > 0;
+      const bool raw = preview_raw->get_subscription_count() > 0;
+      if (!jpeg && !raw) {
+        std::this_thread::sleep_until(next);
+        continue;
+      }
+      std::unique_ptr<TrackPreview> frame;
+      {
+        std::unique_lock<std::mutex> lock(preview_mutex);
+        preview_requested = true;
+        preview_ready.wait_until(lock, next, [&] { return ordered_stop || preview_frame; });
+        preview_requested = false;
+        if (ordered_stop) return;
+        frame = std::move(preview_frame);
+      }
+      if (!frame) continue;
+      if (frame->stamp_ns - last_stamp > 500000000) previous.clear();
+      last_stamp = frame->stamp_ns;
+      const cv::Mat mosaic = render_preview(*frame, previous);
+      std_msgs::msg::Header header;
+      header.frame_id = "cam0";
+      header.stamp = rclcpp::Time(frame->stamp_ns);
+      if (!mosaic.empty() && jpeg) {
+        sensor_msgs::msg::CompressedImage msg;
+        msg.header = header;
+        msg.format = "bgr8; jpeg compressed bgr8";
+        if (cv::imencode(".jpg", mosaic, msg.data, {cv::IMWRITE_JPEG_QUALITY, 75})) preview_jpeg->publish(msg);
+      }
+      if (!mosaic.empty() && raw) preview_raw->publish(*cv_bridge::CvImage(header, "bgr8", mosaic).toImageMsg());
+    } catch (const std::exception &e) {
+      RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000, "跳过特征预览帧：%s", e.what());
+    }
+    std::this_thread::sleep_until(next);
   }
 }
 

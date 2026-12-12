@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# PC only. Keep playback away from the live ROS graph, including TF.
+set -eo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=96 ROS_LOCALHOST_ONLY=1
+unset CYCLONEDDS_URI ROS_DISCOVERY_SERVER
+exec /usr/bin/python3 "$here/replay_trajectory.py" "$@"

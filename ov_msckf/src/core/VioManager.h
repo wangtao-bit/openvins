@@ -53,6 +53,14 @@ class UpdaterSLAM;
 class UpdaterZeroVelocity;
 class Propagator;
 
+struct TrackPreview {
+  std::map<size_t, cv::Mat> images;
+  std::unordered_map<size_t, std::vector<cv::KeyPoint>> points;
+  std::unordered_map<size_t, std::vector<size_t>> ids;
+  std::string overlay;
+  int64_t stamp_ns;
+};
+
 /**
  * @brief Core class that manages the entire system
  *
@@ -122,6 +130,9 @@ public:
 
   /// Get a nice visualization image of what tracks we have
   cv::Mat get_historical_viz_image();
+
+  // Taken between updates by the ordered estimator. Pixels are immutable and shared.
+  TrackPreview snapshot_track_preview(int64_t stamp_ns);
 
   /// Returns 3d SLAM features in the global frame
   std::vector<Eigen::Vector3d> get_features_SLAM();

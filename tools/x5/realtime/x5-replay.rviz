@@ -1,0 +1,48 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Enabled: true
+  Global Options:
+    Background Color: 246; 245; 244
+    Fixed Frame: global
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid (0.25 m)
+      Enabled: true
+      Cell Size: 0.25
+      Plane Cell Count: 40
+      Alpha: 0.35
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: 定位轨迹回放
+      Enabled: true
+      Buffer Length: 1
+      Color: 26; 95; 180
+      Line Style: Billboards
+      Line Width: 0.015
+      Topic:
+        Value: /replay/path
+        Depth: 1
+      Value: true
+    - Class: rviz_default_plugins/Pose
+      Name: IMU 位姿
+      Enabled: true
+      Shape: Axes
+      Axes Length: 0.25
+      Axes Radius: 0.015
+      Topic:
+        Value: /replay/pose
+        Depth: 1
+      Value: true
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 5
+      Pitch: 0.9
+      Yaw: 1.57
+      Target Frame: global

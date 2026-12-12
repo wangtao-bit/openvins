@@ -394,6 +394,11 @@ void VioManager::retriangulate_active_tracks(const ov_core::CameraData &message)
   PRINT_ALL(CYAN "[RETRI-TIME]: %.4f seconds total\n" RESET, (retri_rT3 - retri_rT1).total_microseconds() * 1e-6);
 }
 
+TrackPreview VioManager::snapshot_track_preview(int64_t stamp_ns) {
+  return {trackFEATS->get_last_images(), trackFEATS->get_last_obs(), trackFEATS->get_last_ids(),
+          !is_initialized_vio ? "init" : did_zupt_update ? "zvupt" : "", stamp_ns};
+}
+
 cv::Mat VioManager::get_historical_viz_image() {
 
   // Return if not ready yet
