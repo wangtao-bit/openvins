@@ -1,5 +1,7 @@
 # 在 PC 上为 RDK X5 构建 OpenVINS
 
+[E16 优化方案与论文详解](stereo_ab/E16_OPTIMIZATION.md) · [板端启动与旧版恢复](E16_DEPLOYMENT.md) · [定位、录制和回放](FOREGROUND.md)
+
 目标：Ubuntu 22.04 ARM64、`/opt/ros/humble`、系统 GCC 11 开发文件。PC 上使用 Clang/LLD 生成 ARM64 指令，使用从这块板读取的头文件和库链接；不在板上运行编译器，不依赖 Docker、QEMU 或主机的 ROS 安装。产物是 ROS 2 订阅节点和启动配置，不是用于其他包二次开发的完整 colcon overlay；不包含 `ov_eval`、仿真程序或传感器驱动。
 
 ## 本地准备（首次或板子刷机后）

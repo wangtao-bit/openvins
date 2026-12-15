@@ -4,7 +4,7 @@
 
 ## 板端复查
 
-以 `sunrise` 登录 X5，飞控未解锁，保持相机和场景静止。已在定位时不必重启；如未启动，按[实机说明](../FOREGROUND.md)操作。不要和录包同时运行。执行：
+以 `sunrise` 登录 X5，飞控未解锁，保持相机和场景静止。已在定位时不必重启；如未启动，按[实机说明](../FOREGROUND.md)操作。板端当前版本说明位于 `/home/sunrise/openvins-releases/README.md`。不要和录包同时运行。执行：
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -56,7 +56,7 @@ journalctl --user _SYSTEMD_INVOCATION_ID="$(systemctl --user show x5-stereo-came
   systemctl --user stop x5-openvins-rt
   systemctl --user stop x5-stereo-camera
   install -m 755 run-camera.before-1ms run-camera
-  /home/sunrise/openvins-releases/x5-Y4UiWZPo/start-bench
+  /home/sunrise/openvins-releases/x5-E16-JXDMBkW8/start-bench
 )
 ```
 

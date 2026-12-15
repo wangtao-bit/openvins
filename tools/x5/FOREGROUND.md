@@ -12,14 +12,9 @@ systemctl --user stop x5-stereo-camera.service x5-px4-dds-agent.service
 /home/sunrise/openvins-releases/x5-E16-JXDMBkW8/start-bench
 ```
 
-以上命令启动 2026-12-15 安装的 E16。`start-bench` 发现后台定位已运行时会直接返回，切换版本前要先停定位。已装的 E15N 与 E16 共用相同标定，若需回退，在板端执行以下两行。相机和 IMU 代理可以继续运行。
+以上命令启动 2026-12-15 固化的 E16。板端只保留这一个发布目录，八个旧版本已在电脑校验备份。旧报告和历史归档里的 E15N、E15 及更早版启动路径已失效。需要回退时，先按[当前版本记录与恢复步骤](E16_DEPLOYMENT.md)恢复所需版本。板端同一份说明位于 `/home/sunrise/openvins-releases/README.md`。
 
-```bash
-systemctl --user stop x5-openvins-rt.service
-/home/sunrise/openvins-releases/x5-E15N-5QQ28IBb/start-bench
-```
-
-若只想停用 ARM NEON 加速，先停定位，再运行 `/home/sunrise/openvins-releases/x5-E15-nCizQH1u/start-bench`。它与 E15N 使用相同的 E15 参数。原有 `x5-Y4UiWZPo` 早期版仍保留。重新部署会生成独立目录，启动时以相应部署路径为准。检查本次实际运行的程序可用 `systemctl --user show x5-openvins-rt -p ExecStart`。
+`start-bench` 发现后台定位已运行时会直接返回。切换版本前要先停定位。执行 `systemctl --user show x5-openvins-rt -p ExecStart` 核对本次运行路径。如果要保留 DDS 代理，停机时将第二行改为只停止 `x5-stereo-camera.service`。
 
 E16 在急转时用陀螺仪预测图块形变，保留双目极线检查。只有动态初始化后第一次有内点的 MSCKF 更新同时满足内点稀少、修正量大和不确定度高，才会触发 `【启动零偏保护】`。数值表示加速度零偏修正量的模长。静态初始化不触发。使用实物时先在未解锁的台架检查图像质量、位姿连续性和队列积压。
 
