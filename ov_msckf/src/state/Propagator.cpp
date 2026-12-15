@@ -27,10 +27,39 @@
 #include "state/StateHelper.h"
 #include "utils/print.h"
 #include "utils/quat_ops.h"
+#include <algorithm>
 
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
+
+namespace {
+// X5 bench model for unmodelled dynamics, NOT a calibrated sensor noise density.
+// Above 4 rad/s add bounded independent process variance to the two driving
+// noises before G Q G^T. Keep the bias random walks and sampled rate unchanged.
+void add_rotation_noise(Eigen::Matrix<double, 12, 12> &Qc, const Eigen::Vector3d &w, const Eigen::Vector3d &a,
+                        double dt, double stamp, double support_time, double &last_rapid) {
+  if (!(dt > 0.0) || !std::isfinite(stamp)) return;
+  if (stamp < last_rapid) last_rapid = -std::numeric_limits<double>::infinity();
+  const double excess = std::min(w.norm(), 20.0) - 4.0;
+  if (!(excess > 0.0)) {
+    // E11: wait out brief reversals. Only extend acceleration uncertainty
+    // while recent cross-frame observations can constrain the motion.
+    const double age = stamp - last_rapid;
+    const double support_age = stamp - support_time;
+    if (age > Propagator::recovery_delay && age < 3.0 && support_age >= 0.0 && support_age <= 0.10) {
+      const double sigma = 0.03 * (1.0 - age / 3.0); // m/s^2/sqrt(Hz)
+      Qc.block<3, 3>(3, 3).diagonal().array() += sigma * sigma / dt;
+    }
+    return;
+  }
+  last_rapid = stamp;
+  const double gyro = 0.001 * excess;                          // rad/s/sqrt(Hz)
+  const double accel = 0.0005 * excess * std::min(a.norm(), 40.0); // m/s^2/sqrt(Hz)
+  Qc.block<3, 3>(0, 0).diagonal().array() += gyro * gyro / dt;
+  Qc.block<3, 3>(3, 3).diagonal().array() += accel * accel / dt;
+}
+} // namespace
 
 bool Propagator::measured_angular_rate(const std::shared_ptr<State> &state, double imu_time, Eigen::Vector3d &rate, double &variance) {
   ImuData sample;
@@ -202,6 +231,8 @@ bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double times
     cache_state_est = state->_imu->value();
     cache_state_covariance = StateHelper::get_marginal_covariance(state, {state->_imu});
     cache_t_off = state->_calib_dt_CAMtoIMU->value()(0);
+    // A speculative prediction must never advance the estimator's turn history.
+    cache_last_rapid_time = last_rapid_time.load();
     cache_imu_valid = true;
   }
 
@@ -282,6 +313,9 @@ bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double times
     Qc.block(3, 3, 3, 3) = _noises.sigma_a_2 / dt * Eigen::Matrix3d::Identity();
     Qc.block(6, 6, 3, 3) = _noises.sigma_wb_2 * dt * Eigen::Matrix3d::Identity();
     Qc.block(9, 9, 3, 3) = _noises.sigma_ab_2 * dt * Eigen::Matrix3d::Identity();
+    if (rapid_rotation_noise)
+      add_rotation_noise(Qc, w_hat, a_hat, dt, data_plus.timestamp,
+                         rotation_recovery_noise ? last_supported_time.load() : no_time, cache_last_rapid_time);
     Qd = G * Qc * G.transpose();
     Qd = 0.5 * (Qd + Qd.transpose());
     cache_state_covariance = F * cache_state_covariance * F.transpose() + Qd;
@@ -520,6 +554,12 @@ void Propagator::predict_and_compute(std::shared_ptr<State> state, const ov_core
   Qc.block(3, 3, 3, 3) = std::pow(_noises.sigma_a, 2) / dt * Eigen::Matrix3d::Identity();
   Qc.block(6, 6, 3, 3) = std::pow(_noises.sigma_wb, 2) / dt * Eigen::Matrix3d::Identity();
   Qc.block(9, 9, 3, 3) = std::pow(_noises.sigma_ab, 2) / dt * Eigen::Matrix3d::Identity();
+  if (rapid_rotation_noise) {
+    double last = last_rapid_time.load();
+    add_rotation_noise(Qc, w_hat_avg, a_hat_avg, dt, data_plus.timestamp,
+                       rotation_recovery_noise ? last_supported_time.load() : no_time, last);
+    last_rapid_time = last;
+  }
 
   // Compute the noise injected into the state over the interval
   Qd = Eigen::MatrixXd::Zero(state->imu_intrinsic_size() + 15, state->imu_intrinsic_size() + 15);

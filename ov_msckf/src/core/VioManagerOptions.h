@@ -23,6 +23,7 @@
 #define OV_MSCKF_VIOMANAGEROPTIONS_H
 
 #include <Eigen/Eigen>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -79,6 +80,9 @@ struct VioManagerOptions {
   /// Delay, in seconds, that we should wait from init before we start estimating SLAM features
   double dt_slam_delay = 2.0;
 
+  /// Total position correction allowed for new landmarks on a weak-vision frame (0 disables).
+  double slam_recovery_budget_m = 0;
+
   /// If we should try to use zero velocity update
   bool try_zupt = false;
 
@@ -112,6 +116,9 @@ struct VioManagerOptions {
     init_options.print_and_load(parser);
     if (parser != nullptr) {
       parser->parse_config("dt_slam_delay", dt_slam_delay);
+      parser->parse_config("slam_recovery_budget_m", slam_recovery_budget_m, false);
+      if (!std::isfinite(slam_recovery_budget_m) || slam_recovery_budget_m < 0)
+        throw std::runtime_error("slam_recovery_budget_m must be finite and non-negative");
       parser->parse_config("try_zupt", try_zupt);
       parser->parse_config("zupt_max_velocity", zupt_max_velocity);
       parser->parse_config("zupt_noise_multiplier", zupt_noise_multiplier);
@@ -121,6 +128,7 @@ struct VioManagerOptions {
       parser->parse_config("record_timing_filepath", record_timing_filepath);
     }
     PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
+    PRINT_DEBUG("  - slam_recovery_budget_m: %.3f\n", slam_recovery_budget_m);
     PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);
     PRINT_DEBUG("  - zupt_max_velocity: %.2f\n", zupt_max_velocity);
     PRINT_DEBUG("  - zupt_noise_multiplier: %.2f\n", zupt_noise_multiplier);
@@ -399,6 +407,25 @@ struct VioManagerOptions {
   /// If we should use KLT tracking, or descriptor matcher
   bool use_klt = true;
 
+  /// Check new and tracked pairs in the fixed-calibration ordered stereo pipeline.
+  bool stereo_epipolar_filter = false;
+  bool stereo_recovery = false;
+  bool stereo_rotation_patch = false;
+  double single_track_step_m = 0; // disable the single-feature MSCKF guard by default
+  bool stereo_guided_recovery = false;
+  bool stereo_bidirectional_recovery = false;
+  bool stereo_early_update = false;
+  bool stereo_motion_recovery = false;
+  bool rapid_rotation_noise = false;
+  /// Extend acceleration uncertainty after a turn while visual support is fresh.
+  bool rotation_recovery_noise = false;
+  /// Experimental one-shot regularization of an anomalous dynamic startup.
+  bool startup_bias_guard = false;
+  /// Regularize a large, weakly supported first MSCKF bias step before injection.
+  bool startup_bias_regularization = false;
+  double startup_bias_min_step = 0.60; // m/s^2
+  double startup_bias_sigma = 0.10; // m/s^2, only used on a sparse dynamic startup
+
   /// If should extract aruco tags and estimate them
   bool use_aruco = true;
 
@@ -454,6 +481,42 @@ struct VioManagerOptions {
     if (parser != nullptr) {
       parser->parse_config("use_stereo", use_stereo);
       parser->parse_config("use_klt", use_klt);
+      parser->parse_config("stereo_epipolar_filter", stereo_epipolar_filter, false);
+      parser->parse_config("stereo_recovery", stereo_recovery, false);
+      parser->parse_config("stereo_guided_recovery", stereo_guided_recovery, false);
+      parser->parse_config("stereo_bidirectional_recovery", stereo_bidirectional_recovery, false);
+      parser->parse_config("stereo_rotation_patch", stereo_rotation_patch, false);
+      parser->parse_config("single_track_step_m", single_track_step_m, false);
+      if (!std::isfinite(single_track_step_m) || single_track_step_m < 0)
+        throw std::runtime_error("single_track_step_m must be finite and nonnegative");
+      if (stereo_rotation_patch && (!use_stereo || !use_klt || !stereo_epipolar_filter || stereo_guided_recovery ||
+                                    state_options.do_calib_camera_timeoffset || state_options.do_calib_camera_pose ||
+                                    state_options.do_calib_camera_intrinsics))
+        throw std::runtime_error("stereo_rotation_patch requires fixed-calibration stereo KLT with epipolar filtering and no guided recovery");
+      parser->parse_config("stereo_early_update", stereo_early_update, false);
+      if (stereo_early_update && !(use_stereo && use_klt && stereo_epipolar_filter))
+        throw std::runtime_error("stereo_early_update requires stereo KLT with stereo_epipolar_filter");
+      parser->parse_config("stereo_motion_recovery", stereo_motion_recovery, false);
+      parser->parse_config("rapid_rotation_noise", rapid_rotation_noise, false);
+      parser->parse_config("rotation_recovery_noise", rotation_recovery_noise, false);
+      parser->parse_config("startup_bias_guard", startup_bias_guard, false);
+      parser->parse_config("startup_bias_regularization", startup_bias_regularization, false);
+      parser->parse_config("startup_bias_min_step", startup_bias_min_step, false);
+      if (startup_bias_regularization && (!(startup_bias_min_step > 0) || !std::isfinite(startup_bias_min_step)))
+        throw std::runtime_error("startup_bias_min_step must be finite and positive");
+      parser->parse_config("startup_bias_sigma", startup_bias_sigma, false);
+      if (startup_bias_regularization && (!(startup_bias_sigma > 0) || !std::isfinite(startup_bias_sigma)))
+        throw std::runtime_error("startup_bias_sigma must be finite and positive");
+      if (startup_bias_guard && startup_bias_regularization)
+        throw std::runtime_error("Choose only one startup accelerometer bias guard");
+      if (stereo_motion_recovery && (!stereo_early_update || state_options.do_calib_camera_timeoffset))
+        throw std::runtime_error("stereo_motion_recovery requires stereo_early_update and fixed camera timing");
+      if (stereo_bidirectional_recovery && !stereo_guided_recovery)
+        throw std::runtime_error("stereo_bidirectional_recovery requires stereo_guided_recovery");
+      if (stereo_guided_recovery && !stereo_recovery)
+        throw std::runtime_error("stereo_guided_recovery requires stereo_recovery");
+      if (stereo_recovery && !(use_stereo && use_klt && stereo_epipolar_filter))
+        throw std::runtime_error("stereo_recovery requires stereo KLT with stereo_epipolar_filter");
       parser->parse_config("use_aruco", use_aruco);
       parser->parse_config("downsize_aruco", downsize_aruco);
       parser->parse_config("downsample_cameras", downsample_cameras);

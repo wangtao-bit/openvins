@@ -21,6 +21,7 @@
 
 #include "StateHelper.h"
 
+#include "core/StartupBiasGuard.h"
 #include "state/State.h"
 
 #include "types/Landmark.h"
@@ -32,6 +33,13 @@
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
+
+void StateHelper::add_velocity_uncertainty(const std::shared_ptr<State> &state, const Eigen::Vector3d &sigma) {
+  // PSD addition, not a covariance reset. The next normal propagation transfers
+  // this uncertainty to the new clone. No changes to past clones, FEJ or means.
+  const int id = state->_imu->v()->id();
+  state->_Cov.block<3, 3>(id, id).noalias() += sigma * sigma.transpose();
+}
 
 void StateHelper::EKFPropagation(std::shared_ptr<State> state, const std::vector<std::shared_ptr<Type>> &order_NEW,
                                  const std::vector<std::shared_ptr<Type>> &order_OLD, const Eigen::MatrixXd &Phi,
@@ -114,7 +122,7 @@ void StateHelper::EKFPropagation(std::shared_ptr<State> state, const std::vector
 }
 
 void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<Type>> &H_order, const Eigen::MatrixXd &H,
-                            const Eigen::VectorXd &res, const Eigen::MatrixXd &R) {
+                            const Eigen::VectorXd &res, const Eigen::MatrixXd &R, StartupBiasRegularization *startup) {
 
   //==========================================================
   //==========================================================
@@ -162,11 +170,19 @@ void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std:
   Eigen::MatrixXd K = M_a * Sinv.selfadjointView<Eigen::Upper>();
   // Eigen::MatrixXd K = M_a * S.inverse();
 
+  Eigen::Matrix3d prior_ba;
+  if (startup) {
+    const int id = state->_imu->ba()->id();
+    prior_ba = state->_Cov.block<3, 3>(id, id);
+  }
   // Update Covariance
   state->_Cov.triangularView<Eigen::Upper>() -= K * M_a.transpose();
   state->_Cov = state->_Cov.selfadjointView<Eigen::Upper>();
   // Cov -= K * M_a.transpose();
   // Cov = 0.5*(Cov+Cov.transpose());
+
+  Eigen::VectorXd dx = K * res;
+  if (startup) startup->apply_once(state->_imu->ba()->id(), prior_ba, dx, state->_Cov);
 
   // We should check if we are not positive semi-definitate (i.e. negative diagionals is not s.p.d)
   Eigen::VectorXd diags = state->_Cov.diagonal();
@@ -181,8 +197,7 @@ void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std:
     std::exit(EXIT_FAILURE);
   }
 
-  // Calculate our delta and update all our active states
-  Eigen::VectorXd dx = K * res;
+  // Inject the joint delta into all active states.
   for (size_t i = 0; i < state->_variables.size(); i++) {
     state->_variables.at(i)->update(dx.block(state->_variables.at(i)->id(), 0, state->_variables.at(i)->size(), 1));
   }
@@ -392,7 +407,7 @@ std::shared_ptr<Type> StateHelper::clone(std::shared_ptr<State> state, std::shar
 
 bool StateHelper::initialize(std::shared_ptr<State> state, std::shared_ptr<Type> new_variable,
                              const std::vector<std::shared_ptr<Type>> &H_order, Eigen::MatrixXd &H_R, Eigen::MatrixXd &H_L,
-                             Eigen::MatrixXd &R, Eigen::VectorXd &res, double chi_2_mult) {
+                             Eigen::MatrixXd &R, Eigen::VectorXd &res, double chi_2_mult, InitBudget *budget) {
 
   // Check that this new variable is not already initialized
   if (std::find(state->_variables.begin(), state->_variables.end(), new_variable) != state->_variables.end()) {
@@ -460,13 +475,51 @@ bool StateHelper::initialize(std::shared_ptr<State> state, std::shared_ptr<Type>
   assert(Rup.rows() == Hup.rows());
   assert(Hup.cols() == P_up.cols());
   Eigen::MatrixXd S = Hup * P_up * Hup.transpose() + Rup;
-  double chi2 = resup.dot(S.llt().solve(resup));
+  Eigen::LLT<Eigen::MatrixXd> llt(S);
+  if (llt.info() != Eigen::Success) return false;
+  Eigen::VectorXd innovation = llt.solve(resup);
+  double chi2 = resup.dot(innovation);
 
   // Get what our threshold should be
   boost::math::chi_squared chi_squared_dist(res.rows());
   double chi2_check = boost::math::quantile(chi_squared_dist, 0.95);
-  if (chi2 > chi_2_mult * chi2_check) {
+  if (!std::isfinite(chi2) || chi2 > chi_2_mult * chi2_check) {
     return false;
+  }
+
+  if (budget && Hup.rows()) {
+    // Augmentation leaves the old covariance block unchanged. Predict only the
+    // position rows of K*r before committing either the landmark or the EKF update.
+    Eigen::MatrixXd cross(3, Hup.cols());
+    int col = 0;
+    for (const auto &var : H_order) {
+      cross.middleCols(col, var->size()) = state->_Cov.block(state->_imu->p()->id(), var->id(), 3, var->size());
+      col += var->size();
+    }
+    const Eigen::MatrixXd gain_num = cross * Hup.transpose();
+    for (int i = 0; ; ++i) {
+      const double step = (gain_num * innovation).norm();
+      if (i == 0) budget->peak_m = std::max(budget->peak_m, step);
+      if (std::isfinite(step) && step <= budget->remaining_m) {
+        budget->remaining_m -= step;
+        budget->limited += i > 0;
+        break;
+      }
+      if (!std::isfinite(step) || i == 6) {
+        ++budget->rejected;
+        return false;
+      }
+      // Only downweight the orthogonal update rows. Keep the original innovation
+      // test and use the adjusted noise for both the state and covariance.
+      S += 3 * Rup;
+      Rup *= 4;
+      llt.compute(S);
+      if (llt.info() != Eigen::Success) {
+        ++budget->rejected;
+        return false;
+      }
+      innovation = llt.solve(resup);
+    }
   }
 
   //==========================================================

@@ -20,6 +20,8 @@
  */
 
 #include "DynamicInitializer.h"
+#include "GravityProjection.h"
+#include <opencv2/core.hpp>
 
 #include "ceres/Factor_GenericPrior.h"
 #include "ceres/Factor_ImageReprojCalib.h"
@@ -175,7 +177,8 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
   double time0_in_imu = oldest_camera_time + params.calib_camimu_dt;
   double time1_in_imu = newest_cam_time + params.calib_camimu_dt;
   std::vector<ov_core::ImuData> readings = InitializerHelper::select_imu_readings(*imu_data, time0_in_imu, time1_in_imu);
-  assert(readings.size() > 2);
+  if (readings.size() < 3)
+    return false;
   for (size_t k = 0; k < readings.size() - 1; k++) {
     auto imu0 = readings.at(k);
     auto imu1 = readings.at(k + 1);
@@ -193,29 +196,6 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
   }
   PRINT_DEBUG("[init-d]: |theta_I| = %.4f deg and |accel| = %.4f\n", 180.0 / M_PI * theta_inI_norm, accel_inI_norm);
 
-  //  // Create feature bearing vector in the first frame
-  //  // This gives us: p_FinI0 = depth * bearing
-  //  Eigen::Vector4d q_ItoC = data_ori.camera_q_ItoC.at(cam_id);
-  //  Eigen::Vector3d p_IinC = data_init.camera_p_IinC.at(cam_id);
-  //  Eigen::Matrix3d R_ItoC = quat_2_Rot(q_ItoC);
-  //  std::map<size_t, Eigen::Vector3d> features_bearings;
-  //  std::map<size_t, int> features_index;
-  //  for (auto const &feat : features) {
-  //  if (map_features_num_meas[feat.first] < min_num_meas_to_optimize)
-  //    continue;
-  //    assert(feat->timestamps.find(cam_id) != feat->timestamps.end());
-  //    double timestamp = data_ori.timestamps_cam.at(cam_id).at(0);
-  //    auto it0 = std::find(feat->timestamps.at(cam_id).begin(), feat->timestamps.at(cam_id).end(), timestamp);
-  //    if (it0 == feat->timestamps.at(cam_id).end())
-  //      continue;
-  //    auto idx0 = std::distance(feat->timestamps.at(cam_id).begin(), it0);
-  //    Eigen::Vector3d bearing;
-  //    bearing << feat->uvs_norm.at(cam_id).at(idx0)(0), feat->uvs_norm.at(cam_id).at(idx0)(1), 1;
-  //    bearing = bearing / bearing.norm();
-  //    bearing = R_ItoC.transpose() * bearing;
-  //    features_bearings.insert({feat->featid, bearing});
-  //    features_index.insert({feat->featid, (int)features_index.size()});
-  //  }
   auto rT2 = boost::posix_time::microsec_clock::local_time();
 
   // ======================================================
@@ -225,9 +205,7 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
   // Based on Equation (14) in the following paper:
   // https://ieeexplore.ieee.org/abstract/document/6386235
   // State ordering is: [features, velocity, gravity]
-  // Feature size of 1 will use the first ever bearing of the feature as true (depth only..)
-  const bool use_single_depth = false;
-  int size_feature = (use_single_depth) ? 1 : 3;
+  constexpr int size_feature = 3;
   int num_features = count_valid_features;
   int system_size = size_feature * num_features + 3 + 3;
 
@@ -239,91 +217,67 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
 
   // Now lets pre-integrate from the first time to the last
   assert(oldest_camera_time < newest_cam_time);
-  double last_camera_timestamp = 0.0;
-  std::map<double, std::shared_ptr<ov_core::CpiV1>> map_camera_cpi_I0toIi, map_camera_cpi_IitoIi1;
-  for (auto const &timepair : map_camera_times) {
+  using Integration = std::shared_ptr<ov_core::CpiV1>;
+  std::map<double, Integration> map_camera_cpi_I0toIi, map_camera_cpi_IitoIi1;
+  struct Interval {
+    Integration cpi;
+    std::vector<ov_core::ImuData> samples;
+  };
+  std::vector<Interval> intervals;
+  auto prepare = [&](double start, double end, bool means_only, Integration &dst) {
+    const double t0 = start + params.calib_camimu_dt;
+    const double t1 = end + params.calib_camimu_dt;
+    auto samples = InitializerHelper::select_imu_readings(*imu_data, t0, t1);
+    if (samples.size() < 2 || std::abs((samples.back().timestamp - samples.front().timestamp) - (t1 - t0)) > 0.01) {
+      PRINT_DEBUG(YELLOW "[init-d]: incomplete interval of %.3f s (%zu samples)\n" RESET, t1 - t0, samples.size());
+      return false;
+    }
+    dst = std::make_shared<ov_core::CpiV1>(params.sigma_w, params.sigma_wb, params.sigma_a, params.sigma_ab, true, means_only);
+    dst->setLinearizationPoints(gyroscope_bias, accelerometer_bias);
+    intervals.push_back({dst, std::move(samples)});
+    return true;
+  };
 
-    // No preintegration at the first timestamp
-    double current_time = timepair.first;
-    if (current_time == oldest_camera_time) {
-      map_camera_cpi_I0toIi.insert({current_time, nullptr});
-      map_camera_cpi_IitoIi1.insert({current_time, nullptr});
-      last_camera_timestamp = current_time;
+  // Preserve the original interpolation at both boundaries of each integral.
+  // The prefix seeds only the means. Adjacent intervals need full covariance
+  // and Jacobians for the MLE. Each task owns its samples and CPI instance.
+  double previous = oldest_camera_time;
+  map_camera_cpi_I0toIi[previous] = nullptr;
+  map_camera_cpi_IitoIi1[previous] = nullptr;
+  for (const auto &timepair : map_camera_times) {
+    const double time = timepair.first;
+    if (time == oldest_camera_time)
       continue;
-    }
-
-    // Perform our preintegration from I0 to Ii (used in the linear system)
-    double cpiI0toIi1_time0_in_imu = oldest_camera_time + params.calib_camimu_dt;
-    double cpiI0toIi1_time1_in_imu = current_time + params.calib_camimu_dt;
-    // The prefix only seeds the linear system and trajectory means. MLE factors
-    // below use separate interval integrations with full Jacobians and covariance.
-    auto cpiI0toIi1 = std::make_shared<ov_core::CpiV1>(params.sigma_w, params.sigma_wb, params.sigma_a, params.sigma_ab, true, true);
-    cpiI0toIi1->setLinearizationPoints(gyroscope_bias, accelerometer_bias);
-    std::vector<ov_core::ImuData> cpiI0toIi1_readings =
-        InitializerHelper::select_imu_readings(*imu_data, cpiI0toIi1_time0_in_imu, cpiI0toIi1_time1_in_imu);
-    if (cpiI0toIi1_readings.size() < 2) {
-      PRINT_DEBUG(YELLOW "[init-d]: camera %.2f in has %zu IMU readings!\n" RESET, (cpiI0toIi1_time1_in_imu - cpiI0toIi1_time0_in_imu),
-                  cpiI0toIi1_readings.size());
+    if (!prepare(oldest_camera_time, time, true, map_camera_cpi_I0toIi[time]) ||
+        !prepare(previous, time, false, map_camera_cpi_IitoIi1[time]))
       return false;
-    }
-    double cpiI0toIi1_dt_imu = cpiI0toIi1_readings.at(cpiI0toIi1_readings.size() - 1).timestamp - cpiI0toIi1_readings.at(0).timestamp;
-    if (std::abs(cpiI0toIi1_dt_imu - (cpiI0toIi1_time1_in_imu - cpiI0toIi1_time0_in_imu)) > 0.01) {
-      PRINT_DEBUG(YELLOW "[init-d]: camera IMU was only propagated %.3f of %.3f\n" RESET, cpiI0toIi1_dt_imu,
-                  (cpiI0toIi1_time1_in_imu - cpiI0toIi1_time0_in_imu));
-      return false;
-    }
-    for (size_t k = 0; k < cpiI0toIi1_readings.size() - 1; k++) {
-      auto imu0 = cpiI0toIi1_readings.at(k);
-      auto imu1 = cpiI0toIi1_readings.at(k + 1);
-      cpiI0toIi1->feed_IMU(imu0.timestamp, imu1.timestamp, imu0.wm, imu0.am, imu1.wm, imu1.am);
-    }
-
-    // Perform our preintegration from Ii to Ii1 (used in the mle optimization)
-    double cpiIitoIi1_time0_in_imu = last_camera_timestamp + params.calib_camimu_dt;
-    double cpiIitoIi1_time1_in_imu = current_time + params.calib_camimu_dt;
-    auto cpiIitoIi1 = std::make_shared<ov_core::CpiV1>(params.sigma_w, params.sigma_wb, params.sigma_a, params.sigma_ab, true);
-    cpiIitoIi1->setLinearizationPoints(gyroscope_bias, accelerometer_bias);
-    std::vector<ov_core::ImuData> cpiIitoIi1_readings =
-        InitializerHelper::select_imu_readings(*imu_data, cpiIitoIi1_time0_in_imu, cpiIitoIi1_time1_in_imu);
-    if (cpiIitoIi1_readings.size() < 2) {
-      PRINT_DEBUG(YELLOW "[init-d]: camera %.2f in has %zu IMU readings!\n" RESET, (cpiIitoIi1_time1_in_imu - cpiIitoIi1_time0_in_imu),
-                  cpiIitoIi1_readings.size());
-      return false;
-    }
-    double cpiIitoIi1_dt_imu = cpiIitoIi1_readings.at(cpiIitoIi1_readings.size() - 1).timestamp - cpiIitoIi1_readings.at(0).timestamp;
-    if (std::abs(cpiIitoIi1_dt_imu - (cpiIitoIi1_time1_in_imu - cpiIitoIi1_time0_in_imu)) > 0.01) {
-      PRINT_DEBUG(YELLOW "[init-d]: camera IMU was only propagated %.3f of %.3f\n" RESET, cpiIitoIi1_dt_imu,
-                  (cpiIitoIi1_time1_in_imu - cpiIitoIi1_time0_in_imu));
-      return false;
-    }
-    for (size_t k = 0; k < cpiIitoIi1_readings.size() - 1; k++) {
-      auto imu0 = cpiIitoIi1_readings.at(k);
-      auto imu1 = cpiIitoIi1_readings.at(k + 1);
-      cpiIitoIi1->feed_IMU(imu0.timestamp, imu1.timestamp, imu0.wm, imu0.am, imu1.wm, imu1.am);
-    }
-
-    // Finally push back our integrations!
-    map_camera_cpi_I0toIi.insert({current_time, cpiI0toIi1});
-    map_camera_cpi_IitoIi1.insert({current_time, cpiIitoIi1});
-    last_camera_timestamp = current_time;
+    previous = time;
   }
+  cv::parallel_for_(cv::Range(0, static_cast<int>(intervals.size())), [&](const cv::Range &range) {
+    for (int i = range.start; i < range.end; ++i) {
+      const auto &job = intervals[i];
+      for (size_t k = 1; k < job.samples.size(); ++k) {
+        const auto &a = job.samples[k - 1];
+        const auto &b = job.samples[k];
+        job.cpi->feed_IMU(a.timestamp, b.timestamp, a.wm, a.am, b.wm, b.am);
+      }
+    }
+  });
 
   // Loop through each feature observation and append it!
   // State ordering is: [features, velocity, gravity]
-  Eigen::MatrixXd A = Eigen::MatrixXd::Zero(num_measurements, system_size);
-  Eigen::VectorXd b = Eigen::VectorXd::Zero(num_measurements);
+  Eigen::MatrixXd observations(num_measurements, 10);
+  std::vector<int> track_rows;
+  track_rows.reserve(num_features);
   PRINT_DEBUG("[init-d]: system of %d measurement x %d states created (%d features, %s)\n", num_measurements, system_size, num_features,
               (have_stereo) ? "stereo" : "mono");
   int index_meas = 0;
-  int idx_feat = 0;
   std::map<size_t, int> A_index_features;
   for (auto const &feat : features) {
     if (map_features_num_meas[feat.first] < min_num_meas_to_optimize)
       continue;
-    if (A_index_features.find(feat.first) == A_index_features.end()) {
-      A_index_features.insert({feat.first, idx_feat});
-      idx_feat += 1;
-    }
+    A_index_features.emplace(feat.first, static_cast<int>(track_rows.size()));
+    const int first_row = index_meas;
     for (auto const &camtime : feat.second->timestamps) {
 
       // This camera
@@ -363,44 +317,31 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
         Eigen::MatrixXd H_proj = Eigen::MatrixXd::Zero(2, 3);
         H_proj << 1, 0, -uv_norm(0), 0, 1, -uv_norm(1);
         Eigen::MatrixXd Y = H_proj * R_ItoC * R_I0toIk;
-        Eigen::MatrixXd H_i = Eigen::MatrixXd::Zero(2, system_size);
-        Eigen::MatrixXd b_i = Y * alpha_I0toIk - H_proj * p_IinC;
-        if (size_feature == 1) {
-          assert(false);
-          // Substitute in p_FinI0 = z*bearing_inC0_rotI0 - R_ItoC^T*p_IinC
-          // H_i.block(0, size_feature * A_index_features.at(feat.first), 2, 1) = Y * features_bearings.at(feat.first);
-          // b_i += Y * R_ItoC.transpose() * p_IinC;
-        } else {
-          H_i.block(0, size_feature * A_index_features.at(feat.first), 2, 3) = Y; // feat
-        }
-        H_i.block(0, size_feature * num_features + 0, 2, 3) = -DT * Y;            // vel
-        H_i.block(0, size_feature * num_features + 3, 2, 3) = 0.5 * DT * DT * Y;  // grav
-
-        // Else lets append this to our system!
-        A.block(index_meas, 0, 2, A.cols()) = H_i;
-        b.block(index_meas, 0, 2, 1) = b_i;
+        if (index_meas + 2 > num_measurements)
+          return false;
+        observations.block<2, 3>(index_meas, 0) = Y;
+        observations.block<2, 3>(index_meas, 3) = -DT * Y;
+        observations.block<2, 3>(index_meas, 6) = 0.5 * DT * DT * Y;
+        observations.block<2, 1>(index_meas, 9) = Y * alpha_I0toIk - H_proj * p_IinC;
         index_meas += 2;
       }
     }
+    track_rows.push_back(index_meas - first_row);
   }
+  if (index_meas != num_measurements || static_cast<int>(track_rows.size()) != num_features)
+    return false;
   auto rT3 = boost::posix_time::microsec_clock::local_time();
 
   // ======================================================
   // ======================================================
 
-  // Solve the linear system without constraint
-  // Eigen::MatrixXd AtA = A.transpose() * A;
-  // Eigen::MatrixXd Atb = A.transpose() * b;
-  // Eigen::MatrixXd x_hat = AtA.colPivHouseholderQr().solve(Atb);
-
-  // Constrained solving |g| = 9.81 constraint
-  Eigen::MatrixXd A1 = A.block(0, 0, A.rows(), A.cols() - 3);
-  // Eigen::MatrixXd A1A1_inv = (A1.transpose() * A1).inverse();
-  Eigen::MatrixXd A1A1_inv = (A1.transpose() * A1).llt().solve(Eigen::MatrixXd::Identity(A1.cols(), A1.cols()));
-  Eigen::MatrixXd A2 = A.block(0, A.cols() - 3, A.rows(), 3);
-  Eigen::MatrixXd Temp = A2.transpose() * (Eigen::MatrixXd::Identity(A1.rows(), A1.rows()) - A1 * A1A1_inv * A1.transpose());
-  Eigen::MatrixXd D = Temp * A2;
-  Eigen::MatrixXd d = Temp * b;
+  GravityProjection projection;
+  if (!projection.compute(observations, track_rows)) {
+    PRINT_WARNING(YELLOW "[init-d]: singular or invalid point/velocity system\n" RESET);
+    return false;
+  }
+  auto &D = projection.D;
+  const auto &d = projection.d;
   Eigen::Matrix<double, 7, 1> coeff = InitializerHelper::compute_dongsi_coeff(D, d, params.gravity_mag);
 
   // Create companion matrix of our polynomial
@@ -426,9 +367,8 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
     return false;
   }
 
-  // Find the smallest real eigenvalue
-  // NOTE: we find the one that gives us minimal constraint cost
-  // NOTE: not sure if the best, but one that gives the correct mag should be good?
+  // Only a positive definite shifted system certifies a unique constrained
+  // minimum. Skip other roots instead of solving with a failed factorization.
   bool lambda_found = false;
   double lambda_min = -1;
   double cost_min = INFINITY;
@@ -441,8 +381,12 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
       double lambda = val.real();
       // Eigen::MatrixXd mat = (D - lambda * I_dd) * (D - lambda * I_dd) - 1 / g2 * ddt;
       // double cost = mat.determinant();
-      Eigen::MatrixXd D_lambdaI_inv = (D - lambda * I_dd).llt().solve(I_dd);
-      Eigen::VectorXd state_grav = D_lambdaI_inv * d;
+      Eigen::LLT<Eigen::MatrixXd> factor(D - lambda * I_dd);
+      if (factor.info() != Eigen::Success)
+        continue;
+      Eigen::VectorXd state_grav = factor.solve(d);
+      if (!state_grav.allFinite())
+        continue;
       double cost = std::abs(state_grav.norm() - params.gravity_mag);
       // std::cout << lambda << " - " << cost << " -> " << state_grav.transpose() << std::endl;
       if (!lambda_found || cost < cost_min) {
@@ -459,12 +403,12 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
   PRINT_DEBUG("[init-d]: smallest real eigenvalue = %.5f (cost of %f)\n", lambda_min, cost_min);
 
   // Recover our gravity from the constraint!
-  // Eigen::MatrixXd D_lambdaI_inv = (D - lambda_min * I_dd).inverse();
-  Eigen::MatrixXd D_lambdaI_inv = (D - lambda_min * I_dd).llt().solve(I_dd);
-  Eigen::VectorXd state_grav = D_lambdaI_inv * d;
+  Eigen::VectorXd state_grav = (D - lambda_min * I_dd).llt().solve(d);
 
   // Overwrite our state: [features, velocity, gravity]
-  Eigen::VectorXd state_feat_vel = -A1A1_inv * A1.transpose() * A2 * state_grav + A1A1_inv * A1.transpose() * b;
+  Eigen::VectorXd state_feat_vel = projection.recover(state_grav);
+  if (!state_feat_vel.allFinite())
+    return false;
   Eigen::MatrixXd x_hat = Eigen::MatrixXd::Zero(system_size, 1);
   x_hat.block(0, 0, size_feature * num_features + 3, 1) = state_feat_vel;
   x_hat.block(size_feature * num_features + 3, 0, 3, 1) = state_grav;
@@ -522,14 +466,7 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
   for (auto const &feat : features) {
     if (map_features_num_meas[feat.first] < min_num_meas_to_optimize)
       continue;
-    Eigen::Vector3d p_FinI0;
-    if (size_feature == 1) {
-      assert(false);
-      // double depth = x_hat(size_feature * A_index_features.at(feat.first), 0);
-      // p_FinI0 = depth * features_bearings.at(feat.first) - R_ItoC.transpose() * p_IinC;
-    } else {
-      p_FinI0 = x_hat.block(size_feature * A_index_features.at(feat.first), 0, 3, 1);
-    }
+    const Eigen::Vector3d p_FinI0 = x_hat.block<3, 1>(size_feature * A_index_features.at(feat.first), 0);
     bool is_behind = false;
     for (auto const &camtime : feat.second->timestamps) {
       size_t cam_id = camtime.first;
@@ -926,48 +863,6 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
     return state_imu;
   };
 
-  // Our most recent state is the IMU state!
-  assert(map_states.find(newest_cam_time) != map_states.end());
-  if (_imu == nullptr) {
-    _imu = std::make_shared<ov_type::IMU>();
-  }
-  Eigen::VectorXd imu_state = get_pose(newest_cam_time);
-  _imu->set_value(imu_state);
-  _imu->set_fej(imu_state);
-
-  // Append our IMU clones (includes most recent)
-  for (auto const &statepair : map_states) {
-    Eigen::VectorXd pose = get_pose(statepair.first);
-    if (_clones_IMU.find(statepair.first) == _clones_IMU.end()) {
-      auto _pose = std::make_shared<ov_type::PoseJPL>();
-      _pose->set_value(pose.block(0, 0, 7, 1));
-      _pose->set_fej(pose.block(0, 0, 7, 1));
-      _clones_IMU.insert({statepair.first, _pose});
-    } else {
-      _clones_IMU.at(statepair.first)->set_value(pose.block(0, 0, 7, 1));
-      _clones_IMU.at(statepair.first)->set_fej(pose.block(0, 0, 7, 1));
-    }
-  }
-
-  // Append features as SLAM features!
-  for (auto const &featpair : map_features) {
-    Eigen::Vector3d feature;
-    feature << ceres_vars_feat[featpair.second][0], ceres_vars_feat[featpair.second][1], ceres_vars_feat[featpair.second][2];
-    if (_features_SLAM.find(featpair.first) == _features_SLAM.end()) {
-      auto _feature = std::make_shared<ov_type::Landmark>(3);
-      _feature->_featid = featpair.first;
-      _feature->_feat_representation = LandmarkRepresentation::Representation::GLOBAL_3D;
-      _feature->set_from_xyz(feature, false);
-      _feature->set_from_xyz(feature, true);
-      _features_SLAM.insert({featpair.first, _feature});
-    } else {
-      _features_SLAM.at(featpair.first)->_featid = featpair.first;
-      _features_SLAM.at(featpair.first)->_feat_representation = LandmarkRepresentation::Representation::GLOBAL_3D;
-      _features_SLAM.at(featpair.first)->set_from_xyz(feature, false);
-      _features_SLAM.at(featpair.first)->set_from_xyz(feature, true);
-    }
-  }
-
   // If we optimized calibration, we should also save it to our state
   if (params.init_dyn_mle_opt_calib) {
     // TODO: append our calibration states too if we are doing calibration!
@@ -1016,6 +911,50 @@ bool DynamicInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarian
     PRINT_WARNING(YELLOW "[init-d]: covariance recovery failed...\n" RESET);
     free_state_memory();
     return false;
+  }
+
+  // Commit the candidate only after covariance recovery. A failed solve
+  // must not leave an unaccepted IMU or FEJ state for the next attempt.
+  // Our most recent state is the IMU state!
+  assert(map_states.find(newest_cam_time) != map_states.end());
+  if (_imu == nullptr) {
+    _imu = std::make_shared<ov_type::IMU>();
+  }
+  Eigen::VectorXd imu_state = get_pose(newest_cam_time);
+  _imu->set_value(imu_state);
+  _imu->set_fej(imu_state);
+
+  // Append our IMU clones (includes most recent)
+  for (auto const &statepair : map_states) {
+    Eigen::VectorXd pose = get_pose(statepair.first);
+    if (_clones_IMU.find(statepair.first) == _clones_IMU.end()) {
+      auto _pose = std::make_shared<ov_type::PoseJPL>();
+      _pose->set_value(pose.block(0, 0, 7, 1));
+      _pose->set_fej(pose.block(0, 0, 7, 1));
+      _clones_IMU.insert({statepair.first, _pose});
+    } else {
+      _clones_IMU.at(statepair.first)->set_value(pose.block(0, 0, 7, 1));
+      _clones_IMU.at(statepair.first)->set_fej(pose.block(0, 0, 7, 1));
+    }
+  }
+
+  // Append features as SLAM features!
+  for (auto const &featpair : map_features) {
+    Eigen::Vector3d feature;
+    feature << ceres_vars_feat[featpair.second][0], ceres_vars_feat[featpair.second][1], ceres_vars_feat[featpair.second][2];
+    if (_features_SLAM.find(featpair.first) == _features_SLAM.end()) {
+      auto _feature = std::make_shared<ov_type::Landmark>(3);
+      _feature->_featid = featpair.first;
+      _feature->_feat_representation = LandmarkRepresentation::Representation::GLOBAL_3D;
+      _feature->set_from_xyz(feature, false);
+      _feature->set_from_xyz(feature, true);
+      _features_SLAM.insert({featpair.first, _feature});
+    } else {
+      _features_SLAM.at(featpair.first)->_featid = featpair.first;
+      _features_SLAM.at(featpair.first)->_feat_representation = LandmarkRepresentation::Representation::GLOBAL_3D;
+      _features_SLAM.at(featpair.first)->set_from_xyz(feature, false);
+      _features_SLAM.at(featpair.first)->set_from_xyz(feature, true);
+    }
   }
 
   // construct the covariance we will return

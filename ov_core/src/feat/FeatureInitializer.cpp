@@ -212,7 +212,8 @@ bool FeatureInitializer::single_triangulation_1d(std::shared_ptr<Feature> feat,
 }
 
 bool FeatureInitializer::single_gaussnewton(std::shared_ptr<Feature> feat,
-                                            std::unordered_map<size_t, std::unordered_map<double, ClonePose>> &clonesCAM) {
+                                            std::unordered_map<size_t, std::unordered_map<double, ClonePose>> &clonesCAM,
+                                            bool *baseline_reject) {
 
   // Get into inverse depth
   double rho = 1 / feat->p_FinA(2);
@@ -381,8 +382,10 @@ bool FeatureInitializer::single_gaussnewton(std::shared_ptr<Feature> feat,
   // 1. If the feature is too close
   // 2. If the feature is invalid
   // 3. If the baseline ratio is large
-  if (feat->p_FinA(2) < _options.min_dist || feat->p_FinA(2) > _options.max_dist ||
-      (feat->p_FinA.norm() / base_line_max) > _options.max_baseline || std::isnan(feat->p_FinA.norm())) {
+  const bool invalid_depth = feat->p_FinA(2) < _options.min_dist || feat->p_FinA(2) > _options.max_dist || !feat->p_FinA.allFinite();
+  const bool weak_baseline = !(base_line_max > 0) || feat->p_FinA.norm() / base_line_max > _options.max_baseline;
+  if (baseline_reject) *baseline_reject = !invalid_depth && weak_baseline;
+  if (invalid_depth || weak_baseline) {
     return false;
   }
 

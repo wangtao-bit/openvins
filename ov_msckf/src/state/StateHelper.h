@@ -32,6 +32,7 @@ class Type;
 namespace ov_msckf {
 
 class State;
+struct StartupBiasRegularization;
 
 /**
  * @brief Helper which manipulates the State and its covariance.
@@ -45,6 +46,9 @@ class State;
 class StateHelper {
 
 public:
+  /// Add a rank-one velocity process uncertainty after the current frame's updates.
+  static void add_velocity_uncertainty(const std::shared_ptr<State> &state, const Eigen::Vector3d &sigma);
+
   /**
    * @brief Performs EKF propagation of the state covariance.
    *
@@ -84,9 +88,10 @@ public:
    * @param H Condensed Jacobian of updating measurement
    * @param res Residual of updating measurement
    * @param R Updating measurement covariance
+   * @param startup Optional first MSCKF update regularizer, evaluated before state injection
    */
   static void EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<ov_type::Type>> &H_order, const Eigen::MatrixXd &H,
-                        const Eigen::VectorXd &res, const Eigen::MatrixXd &R);
+                        const Eigen::VectorXd &res, const Eigen::MatrixXd &R, StartupBiasRegularization *startup = nullptr);
 
   /**
    * @brief This will set the initial covaraince of the specified state elements.
@@ -145,6 +150,12 @@ public:
    */
   static std::shared_ptr<ov_type::Type> clone(std::shared_ptr<State> state, std::shared_ptr<ov_type::Type> variable_to_clone);
 
+  struct InitBudget {
+    double remaining_m;
+    double peak_m = 0;
+    int limited = 0, rejected = 0;
+  };
+
   /**
    * @brief Initializes new variable into covariance.
    *
@@ -164,7 +175,7 @@ public:
    */
   static bool initialize(std::shared_ptr<State> state, std::shared_ptr<ov_type::Type> new_variable,
                          const std::vector<std::shared_ptr<ov_type::Type>> &H_order, Eigen::MatrixXd &H_R, Eigen::MatrixXd &H_L,
-                         Eigen::MatrixXd &R, Eigen::VectorXd &res, double chi_2_mult);
+                         Eigen::MatrixXd &R, Eigen::VectorXd &res, double chi_2_mult, InitBudget *budget = nullptr);
 
   /**
    * @brief Initializes new variable into covariance (H_L must be invertible)

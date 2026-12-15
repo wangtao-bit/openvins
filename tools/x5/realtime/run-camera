@@ -4,5 +4,10 @@ cd /home/sunrise/x5-stereo-camera
 source /opt/tros/humble/setup.bash
 export ROS_DOMAIN_ID=0
 export AMENT_PREFIX_PATH="$PWD/install:$AMENT_PREFIX_PATH"
+# Only the camera process uses the optional, board-specific exposure plugin.
+plugin="$PWD/sc132gs-1ms/libmipi_cam_plugin.so"
 export LD_LIBRARY_PATH="$PWD/install/lib:$LD_LIBRARY_PATH"
+if [[ -e "$plugin" ]]; then
+  export LD_LIBRARY_PATH="${plugin%/*}:$LD_LIBRARY_PATH"
+fi
 exec ros2 launch mipi_cam mipi_cam_dual_channel.launch.py dual_combine:=0 mipi_image_width:=1280 mipi_image_height:=640 mipi_camera_calibration_file_path:=default mipi_rotation:=90.0 mipi_out_format:=gray mipi_frame_ts_type:=realtime mipi_lpwm_enable:=True mipi_image_framerate:=30.0

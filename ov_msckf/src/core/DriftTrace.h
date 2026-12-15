@@ -7,10 +7,16 @@
 #include <cmath>
 #include <limits>
 #include <ostream>
+#ifdef OV_STEREO_AB
+#include <functional>
+#endif
 
 namespace ov_msckf {
 // Scoped to a single ordered-camera invocation; never read mutable state on the output thread.
 struct DriftTrace {
+#ifdef OV_STEREO_AB
+  std::function<void()> before_first_update;
+#endif
   static constexpr double na = std::numeric_limits<double>::quiet_NaN();
   enum Step { Start, Zupt, Prop, Msckf, Slam, NewLandmarks, End, Count };
   struct Snapshot {
@@ -35,13 +41,23 @@ struct DriftTrace {
   } ms_gate, slam_gate;
   ov_core::StereoTrackTrace stereo;
   int triangulated = 0, ill_conditioned = 0, reproj_tested = 0, reproj_passed = 0, update_dim = 0;
+  int weak_angle = 0, weak_angle_mono = 0, bad_depth = 0, refine_depth = 0, refine_baseline = 0, gate_rejected = 0;
+  int guarded = 0, limited = 0, rejected_jump = 0;
+  int early_candidates = 0, early_used = 0, temporal_msckf = 0;
+  int early_gate = 0, motion_points = 0, motion_inliers = 0, motion_cells = 0;
+  double early_gate_peak = 0, motion_speed = na, motion_error = na, velocity_sigma = na, motion_range = na, recovery_sigma = 0;
+  double peak_new_step = 0;
   int angle_count = 0;
   double angle_sum = 0;
   double mean_anchor_angle() const { return angle_count ? angle_sum / angle_count : na; }
   // Pixel reprojection RMS per 2D observation, before nullspace projection.
   // Diagnostic only: this is not the estimator's innovation gate.
+  double reproj_sum_sq = 0;
+  int reproj_observations = 0;
   void reprojection(double squared_pixel_error, int components) {
     if (components < 2) return;
+    reproj_sum_sq += squared_pixel_error;
+    reproj_observations += components / 2;
     ++reproj_tested;
     if (squared_pixel_error <= 4.0 * (components / 2)) ++reproj_passed;
   }
@@ -81,7 +97,10 @@ struct DriftTrace {
       for (auto field : {"state_s","px_m","py_m","pz_m","vx_mps","vy_mps","vz_mps"}) o << ',' << name << '_' << field;
     o << ",end_qx,end_qy,end_qz,end_qw,end_bgx_radps,end_bgy_radps,end_bgz_radps,end_bax_mps2,end_bay_mps2,end_baz_mps2";
     o << ",tracked_count_left,tracked_count_right,geometric_inliers_left,geometric_inliers_right,active_tracks,terminated_tracks"
-         ",occupied_cells_left,occupied_cells_right,triangulated_count,triangulation_bad_condition,reprojection_tested,reprojection_passed,msckf_update_count,update_dimension,anchor_angle_n,mean_max_anchor_angle_deg\n";
+         ",occupied_cells_left,occupied_cells_right,triangulated_count,triangulation_bad_condition,reprojection_tested,reprojection_passed,msckf_update_count,update_dimension,anchor_angle_n,mean_max_anchor_angle_deg"
+         ",tri_low_angle,tri_low_angle_mono,tri_bad_depth,refine_bad_depth,refine_low_baseline,ms_gate_rejected,slam_guard,slam_limited,slam_jump_rejected,slam_peak_proposed_m"
+         ",early_candidates,early_used,temporal_msckf,early_gate_rejected,early_reject_peak_ratio,motion_points,motion_inliers,motion_cells"
+         ",motion_speed_mps,motion_disagreement_mps,velocity_sigma_mps,motion_depth_ratio,recovery_sigma_mps\n";
   }
   void write(std::ostream &o, size_t frame, double cam, long long pose_ns) const {
     o << frame << ',' << cam << ',' << pose_ns << ',' << route << ',' << zero << ',' << chi << ',' << chi_limit << ',' << speed << ',' << speed_limit
@@ -93,7 +112,12 @@ struct DriftTrace {
     for (auto x : ba) o << ',' << x;
     o << ',' << stereo.left.lk << ',' << stereo.right.lk << ',' << stereo.left.ransac << ',' << stereo.right.ransac
       << ',' << stereo.active << ',' << stereo.terminated << ',' << stereo.left.cells << ',' << stereo.right.cells
-      << ',' << triangulated << ',' << ill_conditioned << ',' << reproj_tested << ',' << reproj_passed << ',' << ms_used << ',' << update_dim << ',' << angle_count << ',' << mean_anchor_angle() << '\n';
+      << ',' << triangulated << ',' << ill_conditioned << ',' << reproj_tested << ',' << reproj_passed << ',' << ms_used << ',' << update_dim << ',' << angle_count << ',' << mean_anchor_angle()
+      << ',' << weak_angle << ',' << weak_angle_mono << ',' << bad_depth << ',' << refine_depth << ',' << refine_baseline << ',' << gate_rejected
+      << ',' << guarded << ',' << limited << ',' << rejected_jump << ',' << peak_new_step
+      << ',' << early_candidates << ',' << early_used << ',' << temporal_msckf << ',' << early_gate << ',' << early_gate_peak
+      << ',' << motion_points << ',' << motion_inliers << ',' << motion_cells << ',' << motion_speed << ',' << motion_error
+      << ',' << velocity_sigma << ',' << motion_range << ',' << recovery_sigma << '\n';
   }
 };
 } // namespace ov_msckf

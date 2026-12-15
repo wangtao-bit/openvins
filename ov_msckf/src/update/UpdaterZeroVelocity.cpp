@@ -211,7 +211,21 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
     P_marg.block(3, 3, 6, 6) += Q_bias;
   }
   Eigen::MatrixXd S = H * P_marg * H.transpose() + R;
-  double chi2 = res.dot(S.llt().solve(res));
+  const Eigen::LLT<Eigen::MatrixXd> factor(S);
+  if (factor.info() != Eigen::Success || !res.allFinite()) {
+    last_zupt_state_timestamp = 0.0;
+    last_zupt_count = 0;
+    if (trace) trace->zero = "拒绝：无效零速残差或协方差";
+    return false;
+  }
+  const Eigen::VectorXd innovation = factor.solve(res);
+  const double chi2 = res.dot(innovation);
+  if (!std::isfinite(chi2)) {
+    last_zupt_state_timestamp = 0.0;
+    last_zupt_count = 0;
+    if (trace) trace->zero = "拒绝：无效零速卡方值";
+    return false;
+  }
 
   // Get our threshold (we precompute up to 1000 but handle the case that it is more)
   double chi2_check;
@@ -262,6 +276,24 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
             YELLOW "【零速更新】未接受静止判断：估计速度=%.3f 米/秒，卡方值=%.3f，门限=%.3f\n" RESET), state->_imu->vel().norm(), chi2,
                 _options.chi2_multipler * chi2_check);
     return false;
+  }
+  // The IMU-only update constrains attitude and biases, but their cross
+  // covariance with velocity can imply a large speed after a static start.
+  // Test that velocity before touching the feature database or the filter.
+  // The random walk added to S does not change the velocity cross block.
+  // Preserve the explicitly configured visual disparity override.
+  if (!disparity_passed && !integrated_accel_constraint && !explicitly_enforce_zero_motion) {
+    auto order = Hx_order;
+    order.push_back(state->_imu->v());
+    const Eigen::MatrixXd joint = StateHelper::get_marginal_covariance(state, order);
+    const Eigen::Vector3d predicted = state->_imu->vel() + joint.bottomLeftCorner(3, H.cols()) * (H.transpose() * innovation);
+    if (!predicted.allFinite() || predicted.norm() > _zupt_max_velocity) {
+      last_zupt_state_timestamp = 0.0;
+      last_zupt_count = 0;
+      if (trace) trace->zero = "拒绝：更新后速度超限";
+      PRINT_DEBUG("[ZUPT]: predicted speed %.4f m/s exceeds stationary limit %.4f m/s\n", predicted.norm(), _zupt_max_velocity);
+      return false;
+    }
   }
   PRINT_INFO(OV_CONSOLE_TEXT(CYAN "[ZUPT]: accepted |v_IinG| = %.3f (chi2 %.3f < %.3f)\n" RESET,
             CYAN "【零速更新】接受静止判断：估计速度=%.3f 米/秒，卡方值=%.3f，门限=%.3f\n" RESET), state->_imu->vel().norm(), chi2,

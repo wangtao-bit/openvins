@@ -69,9 +69,10 @@ public:
    *
    * In the case that we do not wait for a jump (i.e. `wait_for_jerk` is false), then the system will try to initialize as soon as possible.
    * This is only recommended if you have zero velocity update enabled to handle the stationary cases.
-   * To initialize in this case, we need to have the average angular variance be below the set threshold (i.e. we need to be stationary).
+   * Both halves must pass the accelerometer test. With init_static_gyro_sigma enabled, consistent low-rate halves
+   * can contribute jointly to the initial means and gyro prior. The state epoch remains at the end of the older half.
    *
-   * @param[out] timestamp Timestamp we have initialized the state at
+   * @param[out] timestamp Camera time corresponding to the last IMU sample of the stationary half-window
    * @param[out] covariance Calculated covariance of the returned state
    * @param[out] order Order of the covariance matrix
    * @param[out] t_imu Our imu type element

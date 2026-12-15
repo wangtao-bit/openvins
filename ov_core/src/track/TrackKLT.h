@@ -32,6 +32,14 @@ struct PreparedKltFrame {
   std::vector<Eigen::Matrix3d> rotations; // optional previous-to-current camera bearing rotations
   Eigen::Matrix3d essential = Eigen::Matrix3d::Zero(); // left-to-right stereo geometry in normalized coordinates
   bool have_stereo_geometry = false;
+  bool startup_backlog = false;
+  bool filter_stereo = false;
+  bool recover_stereo = false;
+  bool rotation_patch = false;
+  bool guided_recovery = false;
+  bool bidirectional_recovery = false;
+  Eigen::Matrix3d R_left_to_right = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d t_left_to_right = Eigen::Vector3d::Zero();
   std::vector<cv::Mat> gray;
   std::vector<std::vector<cv::Mat>> pyramids;
 };
@@ -81,6 +89,11 @@ protected:
   struct ReplenishLane;
   std::shared_ptr<ReplenishLane> replenish_lane; // ordered, single stereo pair only
   unsigned int weak_stereo_frames = 0; // updated only by the serial stereo tracker
+  struct RecoveryTrack { size_t age = 0, last_attempt = 0; };
+  std::unordered_map<size_t, RecoveryTrack> recovery_tracks;
+  size_t recovery_frame = 0;
+  size_t previous_pairs = 0;
+  bool recovering = false;
   /**
    * @brief Process a new monocular image
    * @param message Contains our timestamp, images, and camera ids
@@ -95,8 +108,15 @@ protected:
    * @param msg_id_right second image index in message data vector
    */
   double last_ordered_stereo_time = -1.0;
-  void feed_stereo(const CameraData &message, size_t msg_id_left, size_t msg_id_right, bool filter_failed_lk, const std::vector<Eigen::Matrix3d> &rotations, bool ordered_pipeline,
-                   const Eigen::Matrix3d *essential);
+  void feed_stereo(const CameraData &message, size_t msg_id_left, size_t msg_id_right, bool filter_failed_lk,
+                   const PreparedKltFrame &prepared, bool ordered_pipeline);
+  void recover_stereo(const CameraData &message, const PreparedKltFrame &prepared,
+                      std::vector<cv::KeyPoint> &left, std::vector<size_t> &left_ids,
+                      std::vector<cv::KeyPoint> &right, std::vector<size_t> &right_ids);
+  void recover_eye(const CameraData &message, const PreparedKltFrame &prepared, size_t source,
+                   const std::vector<cv::KeyPoint> &src, const std::vector<size_t> &src_ids,
+                   std::vector<cv::KeyPoint> &dst, std::vector<size_t> &dst_ids,
+                   const std::vector<size_t> &candidates, size_t &pairs, size_t target);
 
   /**
    * @brief Detects new features in the current image
@@ -111,26 +131,6 @@ protected:
    */
   void perform_detection_monocular(const std::vector<cv::Mat> &img0pyr, const cv::Mat &mask0, std::vector<cv::KeyPoint> &pts0,
                                    std::vector<size_t> &ids0);
-
-  /**
-   * @brief Detects new features in the current stereo pair
-   * @param img0pyr left image we will detect features on (first level of pyramid)
-   * @param img1pyr right image we will detect features on (first level of pyramid)
-   * @param mask0 mask which has what ROI we do not want features in
-   * @param mask1 mask which has what ROI we do not want features in
-   * @param pts0 left vector of currently extracted keypoints
-   * @param pts1 right vector of currently extracted keypoints
-   * @param ids0 left vector of feature ids for each currently extracted keypoint
-   * @param ids1 right vector of feature ids for each currently extracted keypoint
-   *
-   * This does the same logic as the perform_detection_monocular() function, but we also enforce stereo contraints.
-   * So we detect features in the left image, and then KLT track them onto the right image.
-   * If we have valid tracks, then we have both the keypoint on the left and its matching point in the right image.
-   * Will try to always have the "max_features" being tracked through KLT at each timestep.
-   */
-  void perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, const cv::Mat &mask0,
-                                const cv::Mat &mask1, std::vector<cv::KeyPoint> &pts0,
-                                std::vector<cv::KeyPoint> &pts1, std::vector<size_t> &ids0, std::vector<size_t> &ids1);
 
   /**
    * @brief KLT track between two images, and do RANSAC afterwards
@@ -150,7 +150,8 @@ protected:
                         std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out, bool filter_failed_lk,
                         const Eigen::Matrix3d *rotation = nullptr, double *rotation_gate = nullptr,
                         double *lane_flow_ms = nullptr, double *lane_geometry_ms = nullptr, bool persistently_weak = false,
-                        StereoTrackTrace::Eye *trace = nullptr);
+                        StereoTrackTrace::Eye *trace = nullptr, bool guided = false, bool warp_patch = false,
+                        bool startup_backlog = false);
 
   // Parameters for our FAST grid detector
   int threshold;

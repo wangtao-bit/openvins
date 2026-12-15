@@ -21,6 +21,7 @@
 
 #include "utils/ConsoleLanguage.h"
 #include "InertialInitializer.h"
+#include "InitializationPolicy.h"
 
 #ifndef __ANDROID__
 #include "dynamic/DynamicInitializer.h"
@@ -78,7 +79,8 @@ void InertialInitializer::feed_imu(const ov_core::ImuData &message, double oldes
 }
 
 bool InertialInitializer::initialize(double &timestamp, Eigen::MatrixXd &covariance, std::vector<std::shared_ptr<ov_type::Type>> &order,
-                                     std::shared_ptr<ov_type::IMU> t_imu, bool wait_for_jerk) {
+                                     std::shared_ptr<ov_type::IMU> t_imu, bool wait_for_jerk, size_t pending_pairs) {
+  dynamic_success = false;
 
   // Get the newest and oldest timestamps we will try to initialize between!
   double newest_cam_time = -1;
@@ -138,21 +140,27 @@ bool InertialInitializer::initialize(double &timestamp, Eigen::MatrixXd &covaria
   // CASE2: if both disparities are below the threshold, then the platform has been stationary during both periods
   bool has_jerk = (!disparity_detected_moving_1to0 && disparity_detected_moving_2to1);
   bool is_still = (!disparity_detected_moving_1to0 && !disparity_detected_moving_2to1);
-  if (((has_jerk && wait_for_jerk) || (is_still && !wait_for_jerk)) && params.init_imu_thresh > 0.0) {
+  const auto path = initialization_path(has_jerk, is_still, wait_for_jerk, params.init_imu_thresh > 0.0, params.init_dyn_use, pending_pairs);
+  if (path == InitPath::Static) {
     PRINT_DEBUG(GREEN "[init]: USING STATIC INITIALIZER METHOD!\n" RESET);
     return init_static->initialize(timestamp, covariance, order, t_imu, wait_for_jerk);
-  } else if (params.init_dyn_use && !is_still) {
+  } else if (path == InitPath::Dynamic) {
 #ifndef __ANDROID__
     PRINT_DEBUG(GREEN "[init]: USING DYNAMIC INITIALIZER METHOD!\n" RESET);
     std::map<double, std::shared_ptr<ov_type::PoseJPL>> _clones_IMU;
     std::unordered_map<size_t, std::shared_ptr<ov_type::Landmark>> _features_SLAM;
     if (init_dynamic) {
-      return init_dynamic->initialize(timestamp, covariance, order, t_imu, _clones_IMU, _features_SLAM);
+      dynamic_success = init_dynamic->initialize(timestamp, covariance, order, t_imu, _clones_IMU, _features_SLAM);
+      return dynamic_success;
     }
 #else
     PRINT_ERROR(RED "[init]: DYNAMIC INITIALIZER not available on Android (Ceres Solver not included)\n" RESET);
 #endif
   } else {
+    if (params.init_dyn_use && !is_still) {
+      PRINT_DEBUG("[init]: deferring dynamic solve while draining %zu queued stereo pairs\n", pending_pairs);
+      return false;
+    }
     std::string msg = (has_jerk) ? "" : OV_CONSOLE_TEXT("no accel jerk detected",
             "未检测到加速度突变");
     msg += (has_jerk || is_still) ? "" : ", ";

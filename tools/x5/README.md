@@ -24,9 +24,9 @@ X5 交叉编译使用板上 `~/uav-usb-dds/install` 的 `px4_msgs`。已有旧 s
 
 产物在 `$X5_WORK/bundle-x5-live`（默认 `~/.cache/openvins-x5/bundle-x5-live`）。部署只创建新目录，不会启动节点。切换版本时先停止原有服务，再在 X5 上执行新发布目录中的 `start-bench`。操作见[后台启动、停止与轨迹回放](FOREGROUND.md)，将示例中的发布目录替换为本次部署路径。
 
-唯一实机配置是 `config/x5_fc_rt`，适配 1280×640 灰度双目、旋转参数 90° 和 PX4 FRD IMU。相机–IMU 外参来自 `imucam-20261211-204321`。板端联合录制入口为 `/home/sunrise/x5-kalibr/record_joint.py`，对应的三份 Python 源码在 `tools/x5/kalibr/`。
+实机配置 `config/x5_fc_rt` 适配 1280×640 灰度双目、旋转参数 90° 和 PX4 FRD IMU。相机与 IMU 的外参和时间偏差共同来自 `imucam-20261213-142352-kalibr/kalibr_imucam_chain.yaml`，请成套使用。板端联合录制入口为 `/home/sunrise/x5-kalibr/record_joint.py`，源码见 [record_joint.py](kalibr/record_joint.py)。
 
-重新录制、求解或部署外参时，见 [X5 双目相机与 PX4 IMU 外参标定](../X5_IMU_CAMERA_CALIBRATION.md)。
+当前版本的启动、时延、静态零偏验证与局限见 [E16 验证报告](stereo_ab/E16_REPORT.md)。高速跟踪与前一版的验证细节见 [E15N 验证报告](stereo_ab/E15_REPORT.md)。在电脑上检查已结束的定位日志可运行 `python3 -B tools/x5/stereo_ab/check_live.py /路径/ov-shake-XXXXXX`。日志目录可从板端 `journalctl --user -b -u x5-openvins-rt -o cat` 中的“本次定位日志”找到。将该目录下的 `frames.csv`、`frames.csv.drift.csv`、`frames.csv.publish.csv` 一起复制到电脑即可，无需录制视频。默认筛选传播峰值角速度至少 4 rad/s 的已发布帧，加 `--gyro 0` 检查全部位姿。
 
 ## 重复回位测试
 

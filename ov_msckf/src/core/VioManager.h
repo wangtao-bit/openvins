@@ -32,6 +32,8 @@
 #include <string>
 
 #include "VioManagerOptions.h"
+#include "StereoMotion.h"
+#include "StartupBiasGuard.h"
 
 namespace ov_core {
 struct ImuData;
@@ -87,8 +89,9 @@ public:
    * @brief Feed function for camera measurements
    * @param message Contains our timestamp, images, and camera ids
    */
-  void feed_measurement_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame *prepared = nullptr) {
-    track_image_and_update(message, prepared);
+  void feed_measurement_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame *prepared = nullptr,
+                               size_t pending_pairs = 0) {
+    track_image_and_update(message, prepared, pending_pairs);
   }
   void prepare_ordered_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame &out) const;
 
@@ -109,6 +112,10 @@ public:
 
   /// If we are initialized or not
   bool initialized() { return is_initialized_vio && timelastupdate != -1; }
+
+  /// Read between ordered estimator updates only.
+  const StartupBiasGuard &startup_bias_report() const { return startup_bias; }
+  const StartupBiasRegularization &startup_regularization_report() const { return startup_regularization; }
 
   /// A stationary update can precede the first multi-clone visual update.
   bool stationary_update_accepted() const { return is_initialized_vio && did_zupt_update; }
@@ -167,13 +174,13 @@ protected:
    *
    * @param message Contains our timestamp, images, and camera ids
    */
-  void track_image_and_update(const ov_core::CameraData &message, ov_core::PreparedKltFrame *prepared);
+  void track_image_and_update(const ov_core::CameraData &message, ov_core::PreparedKltFrame *prepared, size_t pending_pairs);
 
   /**
    * @brief This will do the propagation and feature updates to the state
    * @param message Contains our timestamp, images, and camera ids
    */
-  void do_feature_propagate_update(const ov_core::CameraData &message);
+  void do_feature_propagate_update(const ov_core::CameraData &message, bool filtered_stereo = false);
 
   /**
    * @brief This function will try to initialize the state.
@@ -185,7 +192,7 @@ protected:
    * @param message Contains our timestamp, images, and camera ids
    * @return True if we have successfully initialized
    */
-  bool try_to_initialize(const ov_core::CameraData &message);
+  bool try_to_initialize(const ov_core::CameraData &message, size_t pending_pairs);
 
   /**
    * @brief This function will will re-triangulate all features in the current frame
@@ -210,6 +217,7 @@ protected:
   /// Our sparse feature tracker (klt or descriptor)
   std::shared_ptr<ov_core::TrackBase> trackFEATS;
   double last_ordered_klt_stamp = -1;
+  bool startup_tracking_recovery = false;
 
   /// Our aruoc tracker
   std::shared_ptr<ov_core::TrackBase> trackARUCO;
@@ -219,6 +227,8 @@ protected:
 
   /// Boolean if we are initialized or not
   bool is_initialized_vio = false;
+  StartupBiasGuard startup_bias;
+  StartupBiasRegularization startup_regularization;
 
   /// Our MSCKF feature updater
   std::shared_ptr<UpdaterMSCKF> updaterMSCKF;
@@ -251,6 +261,13 @@ protected:
   // If we did a zero velocity update
   bool did_zupt_update = false;
   bool has_moved_since_zupt = false;
+
+  // Count established constraints only: newly inserted landmarks cannot certify recovery.
+  double weak_vision_since = -1;
+  int supported_frames = 0;
+  bool recovering_vision = false;
+  bool need_stereo_support = false;
+  StereoMotionRecovery motion_recovery;
 
   // Good features that where used in the last update (used in visualization)
   std::vector<Eigen::Vector3d> good_features_MSCKF;

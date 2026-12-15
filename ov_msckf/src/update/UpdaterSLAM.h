@@ -74,7 +74,8 @@ public:
    * @param state State of the filter
    * @param feature_vec Features that can be used for update
    */
-  void delayed_init(std::shared_ptr<State> state, std::vector<std::shared_ptr<ov_core::Feature>> &feature_vec);
+  void delayed_init(std::shared_ptr<State> state, std::vector<std::shared_ptr<ov_core::Feature>> &feature_vec,
+                    double position_budget_m = 0);
 
   /**
    * @brief Will change SLAM feature anchors if it will be marginalized

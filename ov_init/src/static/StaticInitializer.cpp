@@ -30,6 +30,7 @@
 #include "utils/print.h"
 #include "utils/quat_ops.h"
 #include "utils/sensor_data.h"
+#include <cmath>
 
 using namespace ov_core;
 using namespace ov_type;
@@ -48,7 +49,7 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   double oldesttime = imu_data->at(0).timestamp;
 
   // Return if we don't have enough for two windows
-  if (newesttime - oldesttime < params.init_window_time) {
+  if (!std::isfinite(newesttime - oldesttime) || newesttime - oldesttime < params.init_window_time) {
     PRINT_INFO(OV_CONSOLE_TEXT(YELLOW "[init-s]: unable to select window of IMU readings, not enough readings\n" RESET,
             YELLOW "【静态初始化】惯性数据不足，等待积累到完整时间窗。\n" RESET));
     return false;
@@ -57,6 +58,8 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   // First lets collect a window of IMU readings from the newest measurement to the oldest
   std::vector<ImuData> window_1to0, window_2to1;
   for (const ImuData &data : *imu_data) {
+    if (!std::isfinite(data.timestamp) || !data.wm.allFinite() || !data.am.allFinite())
+      return false;
     if (data.timestamp > newesttime - 0.5 * params.init_window_time && data.timestamp <= newesttime - 0.0 * params.init_window_time) {
       window_1to0.push_back(data);
     }
@@ -124,6 +127,43 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
     return false;
   }
 
+  // With ZUPT enabled both image halves must already have passed the stillness test.
+  // Pool them only for small, consistent rates on a continuous time grid. Keep
+  // the original epoch so the first propagation covers the same observations.
+  // During jerk initialization the second half contains motion by definition.
+  const double gyro_sigma = params.init_static_gyro_sigma;
+  bool pooled = false;
+  if (!wait_for_jerk && params.init_max_disparity > 0 && gyro_sigma >= 1e-4 && gyro_sigma < 0.02 &&
+      window_2to1.size() >= 20 && window_1to0.size() >= 20 && a_var_2to1 < 0.5 && a_var_1to0 < 0.5 &&
+      (a_avg_2to1 - a_avg_1to0).norm() < 0.2 && std::abs(a_avg_2to1.norm() - params.gravity_mag) < 0.3) {
+    const size_t count = window_2to1.size() + window_1to0.size();
+    const double period = params.init_window_time / count;
+    double previous = newesttime - params.init_window_time;
+    auto quiet = [&](const std::vector<ImuData> &window) {
+      double rate_sq = 0.0;
+      for (const auto &sample : window) {
+        const double dt = sample.timestamp - previous;
+        if (dt <= 0 || dt > 2.5 * period)
+          return false;
+        previous = sample.timestamp;
+        rate_sq += sample.wm.squaredNorm();
+      }
+      return rate_sq / window.size() < 0.06 * 0.06;
+    };
+    Eigen::Vector3d w_sum = Eigen::Vector3d::Zero();
+    for (const auto &sample : window_1to0)
+      w_sum += sample.wm;
+    const Eigen::Vector3d w_recent = w_sum / window_1to0.size();
+    if (quiet(window_2to1) && quiet(window_1to0) && w_recent.norm() < 0.02 && w_avg_2to1.norm() < 0.02 &&
+        (w_recent - w_avg_2to1).norm() < 0.01) {
+      a_avg_2to1 = (window_2to1.size() * a_avg_2to1 + window_1to0.size() * a_avg_1to0) / count;
+      w_avg_2to1 = (window_2to1.size() * w_avg_2to1 + w_sum) / count;
+      pooled = true;
+    }
+  }
+  if (!a_avg_2to1.allFinite() || a_avg_2to1.norm() < 1e-6 || !w_avg_2to1.allFinite())
+    return false;
+
   // Get rotation with z axis aligned with -g (z_in_G=0,0,1)
   Eigen::Vector3d z_axis = a_avg_2to1 / a_avg_2to1.norm();
   Eigen::Matrix3d Ro;
@@ -137,7 +177,9 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   Eigen::Vector3d ba = a_avg_2to1 - quat_2_Rot(q_GtoI) * gravity_inG;
 
   // Set our state variables
-  timestamp = window_2to1.at(window_2to1.size() - 1).timestamp;
+  // Both initializers return camera time. Propagation adds the calibrated
+  // offset when it looks up the first IMU sample (t_imu = t_cam + dt).
+  timestamp = window_2to1.back().timestamp - params.calib_camimu_dt;
   Eigen::VectorXd imu_state = Eigen::VectorXd::Zero(16);
   imu_state.block(0, 0, 4, 1) = q_GtoI;
   imu_state.block(10, 0, 3, 1) = bg;
@@ -153,6 +195,11 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   covariance.block(0, 0, 3, 3) = std::pow(0.02, 2) * Eigen::Matrix3d::Identity(); // q
   covariance.block(3, 3, 3, 3) = std::pow(0.05, 2) * Eigen::Matrix3d::Identity(); // p
   covariance.block(6, 6, 3, 3) = std::pow(0.01, 2) * Eigen::Matrix3d::Identity(); // v (static)
+
+  if (pooled) {
+    covariance.block<3, 3>(9, 9) = (gyro_sigma * gyro_sigma) * Eigen::Matrix3d::Identity();
+    PRINT_INFO("[init-s]: pooled stationary gyro prior, sigma = %.5f rad/s\n", gyro_sigma);
+  }
 
   // A VIO system has 4dof unobservable directions which can be arbitrarily picked.
   // This means that on startup, we can fix the yaw and position to be 100 percent known.

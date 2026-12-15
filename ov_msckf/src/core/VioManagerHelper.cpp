@@ -76,7 +76,7 @@ void VioManager::initialize_with_gt(Eigen::Matrix<double, 17, 1> imustate) {
   PRINT_DEBUG(GREEN "[INIT]: position = %.4f, %.4f, %.4f\n" RESET, state->_imu->pos()(0), state->_imu->pos()(1), state->_imu->pos()(2));
 }
 
-bool VioManager::try_to_initialize(const ov_core::CameraData &message) {
+bool VioManager::try_to_initialize(const ov_core::CameraData &message, size_t pending_pairs) {
 
   // Directly return if the initialization thread is running
   // Note that we lock on the queue since we could have finished an update
@@ -94,7 +94,7 @@ bool VioManager::try_to_initialize(const ov_core::CameraData &message) {
 
   // Run the initialization in a second thread so it can go as slow as it desires
   thread_init_running = true;
-  std::thread thread([&] {
+  std::thread thread([&, pending_pairs] {
     // Returns from our initializer
     double timestamp;
     Eigen::MatrixXd covariance;
@@ -105,7 +105,7 @@ bool VioManager::try_to_initialize(const ov_core::CameraData &message) {
     // We will wait for a jerk if we do not have the zero velocity update enabled
     // Otherwise we can initialize right away as the zero velocity will handle the stationary case
     bool wait_for_jerk = (updaterZUPT == nullptr);
-    bool success = initializer->initialize(timestamp, covariance, order, state->_imu, wait_for_jerk);
+    bool success = initializer->initialize(timestamp, covariance, order, state->_imu, wait_for_jerk, pending_pairs);
 
     // If we have initialized successfully we will set the covariance and state elements as needed
     // TODO: set the clones and SLAM features here so we can start updating right away...

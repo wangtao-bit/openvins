@@ -1,0 +1,87 @@
+--- a/src/x5/hobot_mipi_cap_iml.cpp
++++ b/src/x5/hobot_mipi_cap_iml.cpp
+@@ -44,4 +44,6 @@
+ #include <rclcpp/rclcpp.hpp>
+ #include <json/json.h>
++#include <hbn_isp_api.h>
++#include <cstring>
+ 
+ #define ERR_CON_EQ(ret, a) do {\
+@@ -414,4 +416,67 @@
+ 
+ 
++namespace {
++// SC132GS linear, 30 Hz / LPWM, X5 TROS 2.5.2. On this stack an ISP request
++// of 1000 us reads back 82 coarse lines; 1024 us gives 84 at 84000 lines/s.
++constexpr float kIspSeconds = 0.001024f;
++constexpr float kAnalogMax = 12.0f;
++constexpr float kIspMax = 2.0f;
++constexpr float kTarget = 65.0f;
++
++bool configureStereoExposure(const std::vector<pipe_contex_t> &pipes) {
++  if (pipes.size() != 2) return false;
++  // Allow the sensor tuning and AE engine to initialize after vflow_start.
++  usleep(600000);
++  for (const auto &pipe : pipes) {
++    hbn_isp_sensor_param_t sensor{};
++    if (std::strcmp(pipe.sensor_config.sensor_name, "sc132gs-1280p") != 0 ||
++        hbn_isp_get_sensor_attr(pipe.isp_node_handle, &sensor) != 0 ||
++        sensor.lines_per_second != 84000 || sensor.again_max != 128 || sensor.dgain_max != 0)
++      return false;
++  }
++  for (const auto &pipe : pipes) {
++    const auto isp = pipe.isp_node_handle;
++    hbn_isp_exposure_attr_t attr{};
++    if (hbn_isp_get_exposure_attr(isp, &attr) != 0) return false;
++    attr.mode = HBN_ISP_MODE_AUTO;
++    attr.auto_attr.mode = HBN_ISP_AUTO_EXP_MODE_FIX;
++    attr.auto_attr.target = kTarget;
++    if (hbn_isp_set_exposure_attr(isp, &attr) != 0) return false;
++
++    // FIX uses the exposure table, not the generic min/max ranges. Let AE
++    // increase analog gain first and use ISP gain only at the analog limit.
++    hbn_isp_exposure_table_t table{};
++    table.valid_num = 3;
++    table.exp_table[0] = {kIspSeconds, 1.f, 1.f, 1.f};
++    table.exp_table[1] = {kIspSeconds, kAnalogMax, 1.f, 1.f};
++    table.exp_table[2] = {kIspSeconds, kAnalogMax, 1.f, kIspMax};
++    if (hbn_isp_set_exposure_table(isp, &table) != 0) return false;
++  }
++
++  // AE takes several frames to settle. Do not start publishing on a partial
++  // update. Allow for the sensor's quantized analog steps (12 becomes 12.07).
++  for (size_t i = 0; i < pipes.size(); ++i) {
++    const auto isp = pipes[i].isp_node_handle;
++    hbn_isp_exposure_attr_t attr{};
++    const auto &current = attr.manual_attr;
++    bool ready = false;
++    for (int attempt = 0; attempt < 30 && !ready; ++attempt) {
++      usleep(50000);
++      ready = hbn_isp_get_exposure_attr(isp, &attr) == 0 && attr.mode == HBN_ISP_MODE_AUTO &&
++              std::abs(attr.auto_attr.target - kTarget) < 0.1f &&
++              std::abs(current.exp_time - kIspSeconds) < 0.000005f &&
++              current.again >= 1.f && current.again <= kAnalogMax + 0.2f &&
++              std::abs(current.dgain - 1.f) < 0.01f && current.ispgain >= 1.f &&
++              current.ispgain <= kIspMax + 0.01f;
++    }
++    fprintf(stderr, "SC132GS-1ms eye=%zu ready=%d ISP_us=%.2f gain=%.2f/%.2f/%.2f target=%.1f\n",
++            i, ready, current.exp_time * 1e6, current.again, current.dgain,
++            current.ispgain, attr.auto_attr.target);
++    if (!ready) return false;
++  }
++  return true;
++}
++}  // namespace
++
+ int HobotMipiCapIml::start() {
+   int i = 0, ret = 0;
+@@ -426,4 +491,9 @@
+ 		printf("get vflow %d vse handle error\n", i);
+ 	}
++  }
++  if (cap_info_.fps != 30 || !configureStereoExposure(pipe_contex)) {
++    RCLCPP_ERROR(rclcpp::get_logger("mipi_cam"), "SC132GS-1ms: stereo ISP setup failed");
++    for (const auto &pipe : pipe_contex) hbn_vflow_stop(pipe.vflow_fd);
++    return -1;
+   }
+   started_ = true;

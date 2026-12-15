@@ -21,6 +21,7 @@ rsync -rt "$dir/../../ov_msckf/launch/" "$out/share/ov_msckf/launch/"
 cp "$dir/../../LICENSE" "$out/licenses/OpenVINS"; cp "$X5_SYSROOT/usr/share/doc/libceres2/copyright" "$out/licenses/Ceres"
 install -m644 "$dir/env.bash" "$out/env.bash"
 # Board entry points for the optional ordered stereo bench release.
-install -m755 "$dir/realtime/"{run-live,start-bench} "$out/"
+install -m755 "$dir/realtime/"{run-live,start-bench,record-shake} "$out/"
+install -m644 "$dir/realtime/record_shake.py" "$out/"
 install -m644 "$dir/realtime/"{check_stereo.py,x5-live-path.rviz,x5-dds.xml} "$out/"
 install -m644 "$dir/FOREGROUND.md" "$out/FOREGROUND.md"

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -eo pipefail
+r=$(cd -- "$(dirname -- "$0")" && pwd)
+source "$r/env.bash"
+export ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 OPENBLAS_NUM_THREADS=1
+# Release large image buffers back to Linux as they are written to disk.
+export MALLOC_MMAP_THRESHOLD_=131072
+umask 077
+exec 8>"${XDG_RUNTIME_DIR:-/tmp}/openvins-x5-record-${UID}.lock"
+flock -n 8 || { echo '已有晃动录制或保存任务。' >&2; exit 1; }
+exec /usr/bin/python3 -u "$r/record_shake.py" "$@"

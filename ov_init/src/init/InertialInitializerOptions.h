@@ -66,6 +66,9 @@ struct InertialInitializerOptions {
   /// Variance threshold on our acceleration to be classified as moving
   double init_imu_thresh = 1.0;
 
+  /// Optional gyro-bias standard deviation (rad/s) for a verified two-half static start. Zero disables it.
+  double init_static_gyro_sigma = 0.0;
+
   /// Max disparity we will consider the unit to be stationary
   double init_max_disparity = 1.0;
 
@@ -126,6 +129,7 @@ struct InertialInitializerOptions {
     if (parser != nullptr) {
       parser->parse_config("init_window_time", init_window_time);
       parser->parse_config("init_imu_thresh", init_imu_thresh);
+      parser->parse_config("init_static_gyro_sigma", init_static_gyro_sigma, false);
       parser->parse_config("init_max_disparity", init_max_disparity);
       parser->parse_config("init_max_features", init_max_features);
       parser->parse_config("init_dyn_use", init_dyn_use);
@@ -149,6 +153,7 @@ struct InertialInitializerOptions {
     }
     PRINT_DEBUG("  - init_window_time: %.2f\n", init_window_time);
     PRINT_DEBUG("  - init_imu_thresh: %.2f\n", init_imu_thresh);
+    PRINT_DEBUG("  - init_static_gyro_sigma: %.5f\n", init_static_gyro_sigma);
     PRINT_DEBUG("  - init_max_disparity: %.2f\n", init_max_disparity);
     PRINT_DEBUG("  - init_max_features: %.2f\n", init_max_features);
     if (init_max_features < 15) {

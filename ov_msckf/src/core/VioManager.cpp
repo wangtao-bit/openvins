@@ -23,6 +23,8 @@
 #include "utils/FramePerformance.h"
 #include "VioManager.h"
 #include "core/DriftTrace.h"
+#include "core/StereoEarlyUpdate.h"
+#include "core/StereoMotion.h"
 
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
@@ -38,6 +40,7 @@
 #include "utils/sensor_data.h"
 
 #include "init/InertialInitializer.h"
+#include "init/InitializationPolicy.h"
 
 #include "state/Propagator.h"
 #include "state/State.h"
@@ -261,7 +264,13 @@ void VioManager::prepare_ordered_camera(const ov_core::CameraData &message, Prep
   std::static_pointer_cast<TrackKLT>(trackFEATS)->prepare(message, out, true);
 }
 
-void VioManager::track_image_and_update(const ov_core::CameraData &message_const, PreparedKltFrame *prepared) {
+void VioManager::track_image_and_update(const ov_core::CameraData &message_const, PreparedKltFrame *prepared, size_t pending_pairs) {
+  // Keep the complete initialization identical to the baseline. Check once,
+  // before predicting tracks or propagating the next image.
+  if (params.startup_bias_guard && initialized() && !startup_bias.checked &&
+      startup_bias.apply_once(state, initializer->initialized_dynamically(), params.init_options.init_dyn_bias_a)) {
+    propagator->invalidate_cache();
+  }
 
   auto *trace = DriftTrace::current();
   if (trace && is_initialized_vio) {
@@ -303,13 +312,28 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
       }
     }
   }
-  if (prepared && FramePerformance::current() && message.sensor_ids.size() == 2) {
+  if (prepared && message.sensor_ids.size() == 2) {
+    startup_tracking_recovery = ov_init::startup_tracking_limited(is_initialized_vio, thread_init_success.load(),
+                                                                 startup_tracking_recovery, pending_pairs);
+    prepared->startup_backlog = startup_tracking_recovery;
+    prepared->filter_stereo = params.stereo_epipolar_filter && params.use_stereo && initialized();
     const auto &left = state->_calib_IMUtoCAM.at(message.sensor_ids[0]);
     const auto &right = state->_calib_IMUtoCAM.at(message.sensor_ids[1]);
     const Eigen::Matrix3d R = right->Rot() * left->Rot().transpose();
     const Eigen::Vector3d baseline = right->pos() - R * left->pos();
     prepared->essential = skew_x(baseline) * R;
+    prepared->rotation_patch = prepared->filter_stereo && params.stereo_rotation_patch;
+    prepared->recover_stereo = prepared->filter_stereo && params.stereo_recovery;
+    prepared->guided_recovery = prepared->recover_stereo && params.stereo_guided_recovery;
+    prepared->bidirectional_recovery = prepared->guided_recovery && params.stereo_bidirectional_recovery;
+    if (prepared->recover_stereo) {
+      prepared->R_left_to_right = R;
+      prepared->t_left_to_right = baseline;
+    }
     prepared->have_stereo_geometry = baseline.norm() > 1e-9;
+    if (prepared->filter_stereo && (!prepared->have_stereo_geometry || state->_options.do_calib_camera_intrinsics ||
+                                    state->_options.do_calib_camera_pose))
+      throw std::runtime_error("stereo_epipolar_filter requires a fixed, nonzero stereo baseline and fixed intrinsics");
   }
   if (prepared) last_ordered_klt_stamp = message.timestamp;
   // Perform our feature tracking!
@@ -338,6 +362,12 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
     if (did_zupt_update) {
       assert(state->_timestamp == message.timestamp);
       if (trace) { trace->route = "零速分支"; trace->capture(DriftTrace::End, state); }
+      weak_vision_since = -1;
+      supported_frames = 0;
+      recovering_vision = false;
+      need_stereo_support = false;
+      motion_recovery = {};
+      if (params.rotation_recovery_noise) propagator->set_rotation_support(0, 0);
       propagator->clean_old_imu_measurements(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0) - 0.10);
       updaterZUPT->clean_old_imu_measurements(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0) - 0.10);
       propagator->invalidate_cache();
@@ -348,7 +378,7 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
   // If we do not have VIO initialization, then try to initialize
   // TODO: Or if we are trying to reset the system, then do that here!
   if (!is_initialized_vio) {
-    is_initialized_vio = try_to_initialize(message);
+    is_initialized_vio = try_to_initialize(message, pending_pairs);
     if (!is_initialized_vio) {
       double time_track = (rT2 - rT1).total_microseconds() * 1e-6;
       PRINT_DEBUG(BLUE "[TIME]: %.4f seconds for tracking\n" RESET, time_track);
@@ -358,11 +388,11 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
 
   // Call on our propagate and update function
   if (trace && std::isnan(trace->snap[DriftTrace::Start].stamp)) trace->capture(DriftTrace::Start, state);
-  do_feature_propagate_update(message);
+  do_feature_propagate_update(message, prepared && prepared->filter_stereo && message.sensor_ids.size() == 2);
   if (trace) trace->capture(DriftTrace::End, state);
 }
 
-void VioManager::do_feature_propagate_update(const ov_core::CameraData &message) {
+void VioManager::do_feature_propagate_update(const ov_core::CameraData &message, bool filtered_stereo) {
 
   //===================================================================================
   // State propagation, and clone augmentation
@@ -575,10 +605,59 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // NOTE: this should only really be used if you want to track a lot of features, or have limited computational resources
   if ((int)featsup_MSCKF.size() > state->_options.max_msckf_in_update)
     featsup_MSCKF.erase(featsup_MSCKF.begin(), featsup_MSCKF.end() - state->_options.max_msckf_in_update);
+  StereoEarlyUpdate early;
+  StereoMotion motion;
+  double velocity_sigma = 0;
+  const bool can_append = need_stereo_support && int(featsup_MSCKF.size()) < state->_options.max_msckf_in_update;
+  if (filtered_stereo && params.stereo_early_update && (can_append || motion_recovery.pending()) && state->_clones_IMU.size() >= 2) {
+    const double prev = std::next(state->_clones_IMU.rbegin())->first;
+    const auto live = trackFEATS->get_feature_database()->features_containing(message.timestamp, false, true);
+    if (can_append)
+      early.append(live, feats_slam, featsup_MSCKF, state->_options.max_msckf_in_update, message.sensor_ids[0], message.sensor_ids[1],
+                   prev, message.timestamp);
+    if (trace) trace->early_candidates = early.size();
+    if (params.stereo_motion_recovery) {
+      motion = StereoMotion::estimate(*state, live, message.sensor_ids[0], message.sensor_ids[1]);
+      velocity_sigma = std::sqrt(StateHelper::get_marginal_covariance(state, {state->_imu->v()}).diagonal().maxCoeff());
+      if (trace) {
+        trace->motion_points = motion.points;
+        trace->motion_inliers = motion.inliers;
+        trace->motion_cells = motion.cells;
+        trace->motion_range = motion.depth_ratio;
+        trace->velocity_sigma = velocity_sigma;
+        if (motion.inliers) {
+          trace->motion_speed = motion.velocity.norm();
+          trace->motion_error = motion.disagreement.norm();
+        }
+      }
+    }
+  }
   select.stop();
   if (auto *p = ov_core::FramePerformance::current()) p->msckf_candidates = featsup_MSCKF.size();
+#ifdef OV_STEREO_AB
+  if (timelastupdate == -1 && trace && trace->before_first_update) trace->before_first_update();
+#endif
+  StartupBiasRegularization *startup = nullptr;
+  if (params.startup_bias_regularization && !startup_regularization.checked) {
+    startup_regularization.sigma = params.startup_bias_sigma;
+    startup_regularization.min_step = params.startup_bias_min_step;
+    startup_regularization.dynamic = initializer->initialized_dynamically();
+    startup = &startup_regularization;
+  }
   ov_core::FrameTimer msckf(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_total_ms, "msckf_total");
-  updaterMSCKF->update(state, featsup_MSCKF);
+  updaterMSCKF->update(state, featsup_MSCKF, early.size() ? &early : nullptr, startup,
+                        timelastupdate == -1 ? 0.0 : params.single_track_step_m);
+  if (startup && startup->applied) {
+    PRINT_INFO(OV_CONSOLE_TEXT("[MSCKF]: startup accel bias guard: %zu inliers, step %.4f -> %.4f m/s^2\n",
+                               "【启动零偏保护】MSCKF 内点 %zu，加速度计零偏修正量 %.4f -> %.4f m/s^2\n"),
+               startup->inliers, startup->proposed, startup->used);
+  }
+  const int early_used = early.consume(featsup_MSCKF);
+  if (trace) {
+    trace->early_used = early_used;
+    trace->early_gate = early.rejected;
+    trace->early_gate_peak = early.peak_rejected_ratio;
+  }
   if (trace) { trace->route = "视觉分支"; trace->capture(DriftTrace::Msckf, state); }
   msckf.stop();
   propagator->invalidate_cache();
@@ -607,8 +686,48 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   rT5 = boost::posix_time::microsec_clock::local_time();
   ov_core::FrameTimer delay(ov_core::FramePerformance::current(), &ov_core::FramePerformance::delayed_init_ms, "delayed_init");
   const bool trace_delay = trace && !feats_slam_DELAYED.empty();
-  updaterSLAM->delayed_init(state, feats_slam_DELAYED);
+  // Limit early consumption of live tracks. Count multi-clone inliers separately
+  // for diagnosis: a same-clone stereo pair need not constrain motion.
+  if (trace || params.rotation_recovery_noise) {
+    const auto temporal = std::count_if(featsup_MSCKF.begin(), featsup_MSCKF.end(), StereoEarlyUpdate::spans_clones);
+    if (trace) trace->temporal_msckf = temporal;
+    if (params.rotation_recovery_noise) {
+      const double imu_time = state->_timestamp + state->_calib_dt_CAMtoIMU->value()(0);
+      propagator->set_rotation_support(imu_time, filtered_stereo ? temporal + feats_slam_UPDATE.size() : 0);
+    }
+  }
+  need_stereo_support = filtered_stereo && params.stereo_early_update && featsup_MSCKF.size() + feats_slam_UPDATE.size() < 3;
+  if (params.slam_recovery_budget_m > 0) {
+    const auto support = featsup_MSCKF.size() + feats_slam_UPDATE.size();
+    // With stereo motion monitoring, arm the guard only on a confirmed
+    // recovery. A brief occlusion alone need not invalidate the next landmark.
+    if (!params.stereo_motion_recovery && weak_vision_since >= 0 && message.timestamp - weak_vision_since >= 0.20)
+      recovering_vision = true;
+    if (support == 0 || (recovering_vision && support < 3)) {
+      supported_frames = 0;
+      if (weak_vision_since < 0) weak_vision_since = message.timestamp;
+    } else {
+      weak_vision_since = -1;
+      // Keep the guard until weak frames have aged out of the clone window.
+      if (recovering_vision && ++supported_frames > state->_options.max_clone_size) recovering_vision = false;
+    }
+  }
+  if (trace) trace->guarded = recovering_vision;
+  updaterSLAM->delayed_init(state, feats_slam_DELAYED, recovering_vision ? params.slam_recovery_budget_m : 0);
   if (trace_delay) { trace->new_used = feats_slam_DELAYED.size(); trace->capture(DriftTrace::NewLandmarks, state); }
+  if (params.stereo_motion_recovery) {
+    const auto extra = motion_recovery.consider(message.timestamp, motion, velocity_sigma, early.size(), early.rejected,
+                                                 featsup_MSCKF.size() + feats_slam_UPDATE.size() + feats_slam_DELAYED.size());
+    if (extra.squaredNorm() > 0) {
+      if (params.slam_recovery_budget_m > 0) {
+        recovering_vision = true;
+        supported_frames = 0;
+      }
+      StateHelper::add_velocity_uncertainty(state, extra);
+      propagator->invalidate_cache();
+      if (trace) trace->recovery_sigma = extra.norm();
+    }
+  }
   delay.stop();
   ov_core::FrameTimer marg(ov_core::FramePerformance::current(), &ov_core::FramePerformance::marginalization_ms, "marginalization");
   rT6 = boost::posix_time::microsec_clock::local_time();
@@ -715,6 +834,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
     Eigen::Matrix<double, 3, 1> dx = state->_imu->pos() - state->_clones_IMU.at(timelastupdate)->pos();
     distance += dx.norm();
   }
+  if (timelastupdate == -1 && params.rapid_rotation_noise) propagator->enable_rapid_rotation_noise(params.rotation_recovery_noise);
   timelastupdate = message.timestamp;
 
   // Debug, print our current state

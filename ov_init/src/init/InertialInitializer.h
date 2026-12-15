@@ -91,13 +91,19 @@ public:
    * @param[out] covariance Calculated covariance of the returned state
    * @param[out] order Order of the covariance matrix
    * @param[out] t_imu Our imu type (need to have correct ids)
+   * @param pending_pairs Stereo pairs behind this one on the ordered estimator worker
    * @param wait_for_jerk If true we will wait for a "jerk"
    * @return True if we have successfully initialized our system
    */
   bool initialize(double &timestamp, Eigen::MatrixXd &covariance, std::vector<std::shared_ptr<ov_type::Type>> &order,
-                  std::shared_ptr<ov_type::IMU> t_imu, bool wait_for_jerk = true);
+                  std::shared_ptr<ov_type::IMU> t_imu, bool wait_for_jerk = true, size_t pending_pairs = 0);
+
+  /// Read after the initialization worker has reported success.
+  bool initialized_dynamically() const { return dynamic_success; }
 
 protected:
+  bool dynamic_success = false;
+
   /// Initialization parameters
   InertialInitializerOptions params;
 

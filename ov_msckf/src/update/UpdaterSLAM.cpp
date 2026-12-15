@@ -59,7 +59,8 @@ UpdaterSLAM::UpdaterSLAM(UpdaterOptions &options_slam, UpdaterOptions &options_a
   }
 }
 
-void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::shared_ptr<Feature>> &feature_vec) {
+void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::shared_ptr<Feature>> &feature_vec,
+                               double position_budget_m) {
 
   // Return if no features
   if (feature_vec.empty())
@@ -147,6 +148,7 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
   rT2 = boost::posix_time::microsec_clock::local_time();
 
   // 4. Compute linear system for each feature, nullspace project, and reject
+  StateHelper::InitBudget budget{position_budget_m};
   auto it2 = feature_vec.begin();
   while (it2 != feature_vec.end()) {
 
@@ -231,7 +233,8 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
     // Try to initialize, delete new pointer if we failed
     double chi2_multipler =
         ((int)feat.featid < state->_options.max_aruco_features) ? _options_aruco.chi2_multipler : _options_slam.chi2_multipler;
-    if (StateHelper::initialize(state, landmark, Hx_order, H_x, H_f, R, res, chi2_multipler)) {
+    if (StateHelper::initialize(state, landmark, Hx_order, H_x, H_f, R, res, chi2_multipler,
+                                position_budget_m > 0 ? &budget : nullptr)) {
       state->_features_SLAM.insert({(*it2)->featid, landmark});
       (*it2)->to_delete = true;
       it2++;
@@ -239,6 +242,11 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
       (*it2)->to_delete = true;
       it2 = feature_vec.erase(it2);
     }
+  }
+  if (auto *trace = DriftTrace::current()) {
+    trace->limited = budget.limited;
+    trace->rejected_jump = budget.rejected;
+    trace->peak_new_step = budget.peak_m;
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
 

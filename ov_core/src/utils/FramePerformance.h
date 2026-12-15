@@ -51,7 +51,9 @@ struct FramePerformance {
   X(stereo_observed_pairs) X(stereo_epipolar_over2px) X(stereo_epipolar_undefined) X(stereo_epipolar_max_px) \
   X(msckf_short_input) X(msckf_short_after_clone_cleanup) X(msckf_triangulation_reject) X(msckf_refinement_reject) \
   X(msckf_short) X(msckf_geometry_reject) X(msckf_gate_reject) \
-  X(publish_ms) X(log_ms) X(frame_compute_ms) X(tracked_left) X(tracked_right) X(msckf_candidates) X(msckf_inliers)
+  X(publish_ms) X(log_ms) X(frame_compute_ms) X(tracked_left) X(tracked_right) X(msckf_candidates) X(msckf_inliers) \
+  X(stereo_filter_active) X(stereo_new_checked) X(stereo_new_rejected) X(stereo_tracked_rejected) \
+  X(stereo_recovery_attempted) X(stereo_recovered) X(stereo_recovery_ms)
 #define OV_FIELD(n) double n = 0;
   OV_FRAME_METRICS(OV_FIELD)
 #undef OV_FIELD

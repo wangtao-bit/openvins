@@ -569,6 +569,8 @@ void ROS2Visualizer::visualize_final() {
     PRINT_INFO(REDPURPLE "NEES: %.3f (m) position\n\n" RESET, summed_nees_pos / summed_number);
   }
 
+  // No pose was published if the node stopped before initialization.
+  if (!start_time_set) return;
   // Print the total time
   rT2 = boost::posix_time::microsec_clock::local_time();
   PRINT_INFO(OV_CONSOLE_TEXT(REDPURPLE "TIME: %.3f seconds\n\n" RESET,
@@ -1139,6 +1141,7 @@ void ROS2Visualizer::ordered_loop() {
     Perf row;
     std::unique_ptr<ov_core::PreparedKltFrame> prepared;
     Perf::Time dequeued;
+    size_t pending_pairs = 0;
     {
       std::unique_lock<std::mutex> lock(camera_queue_mtx);
       ready.wait(lock, [&] { return ordered_stop || (!camera_queue.empty() && (!pipeline_preparation || prepared_front) && newest_imu >= camera_queue.front().timestamp + coverage_offset); });
@@ -1146,6 +1149,7 @@ void ROS2Visualizer::ordered_loop() {
       const double backlog = newest_cam - camera_queue.front().timestamp;
       max_backlog_ms = std::max(max_backlog_ms, 1000 * backlog);
       const auto queue_depth = camera_queue.size();
+      pending_pairs = queue_depth - 1;
       // Measurement-time span can grow during burst delivery even when the oldest
       // frame has spent little wall time in the queue. Consume every admitted
       // stereo pair in FIFO order; the bounded admission fault exposes overload.
@@ -1207,9 +1211,9 @@ void ROS2Visualizer::ordered_loop() {
     auto drift = drift_enabled ? std::make_unique<DriftTrace>() : nullptr;
     if (drift) {
       DriftTrace::Scope scope(drift.get());
-      _app->feed_measurement_camera(cam, prepared.get());
+      _app->feed_measurement_camera(cam, prepared.get(), pending_pairs);
     } else {
-      _app->feed_measurement_camera(cam, prepared.get());
+      _app->feed_measurement_camera(cam, prepared.get(), pending_pairs);
     }
     if (_app->get_state()->_options.do_calib_camera_timeoffset) {
       // Only this worker reads EKF state. Hand the post-update time shift to

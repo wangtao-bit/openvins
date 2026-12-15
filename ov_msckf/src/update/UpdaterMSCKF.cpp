@@ -21,7 +21,10 @@
 
 #include "utils/FramePerformance.h"
 #include "UpdaterMSCKF.h"
+#include "core/StartupBiasGuard.h"
+#include "SingleTrackWeight.h"
 #include "core/DriftTrace.h"
+#include "core/StereoEarlyUpdate.h"
 
 #include "UpdaterHelper.h"
 
@@ -57,7 +60,8 @@ UpdaterMSCKF::UpdaterMSCKF(UpdaterOptions &options, ov_core::FeatureInitializerO
   }
 }
 
-void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_ptr<Feature>> &feature_vec) {
+void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_ptr<Feature>> &feature_vec, StereoEarlyUpdate *early,
+                          StartupBiasRegularization *startup, double single_track_step_m) {
 
   // Return if no features
   if (feature_vec.empty())
@@ -139,15 +143,31 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
       double angle_deg = 0;
       success_tri = initializer_feat->single_triangulation(*it1, clones_cam, trace ? &bad_condition : nullptr, trace ? &angle_deg : nullptr);
       if (trace && std::isfinite(angle_deg)) { trace->angle_sum += angle_deg; ++trace->angle_count; }
-      if (trace && bad_condition) ++trace->ill_conditioned;
+      if (trace && bad_condition) {
+        ++trace->ill_conditioned;
+        // Split ill-conditioned tracks by observed, rotation-compensated parallax.
+        // This diagnostic threshold is not a new acceptance gate.
+        if (angle_deg < 1.0) {
+          ++trace->weak_angle;
+          size_t eyes = 0;
+          for (const auto &eye : (*it1)->timestamps) eyes += !eye.second.empty();
+          if (eyes == 1) ++trace->weak_angle_mono;
+        }
+      } else if (trace && !success_tri) ++trace->bad_depth;
     }
+    if (trace && !success_tri && initializer_feat->config().triangulate_1d) ++trace->bad_depth;
 
     if (trace && success_tri) ++trace->triangulated;
 
     // Refinement requires the depth seed written by successful triangulation.
     bool success_refine = true;
     if (success_tri && initializer_feat->config().refine_features) {
-      success_refine = initializer_feat->single_gaussnewton(*it1, clones_cam);
+      bool weak_baseline = false;
+      success_refine = initializer_feat->single_gaussnewton(*it1, clones_cam, trace ? &weak_baseline : nullptr);
+      if (trace && !success_refine) {
+        if (weak_baseline) ++trace->refine_baseline;
+        else ++trace->refine_depth;
+      }
     }
 
     // Remove the feature if not a success
@@ -253,7 +273,9 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     gate.stop();
     // Check if we should delete or not
-    if (chi2 > _options.chi2_multipler * chi2_check) {
+    if (!std::isfinite(chi2) || chi2 > _options.chi2_multipler * chi2_check) {
+      if (early) early->gate_reject(feat.featid, chi2 / (_options.chi2_multipler * chi2_check));
+      if (auto *t = DriftTrace::current()) ++t->gate_rejected;
       (*it2)->to_delete = true;
       if (auto *p = ov_core::FramePerformance::current()) ++p->msckf_gate_reject;
       it2 = feature_vec.erase(it2);
@@ -319,7 +341,18 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
   // 6. With all good features update the state
   ov_core::FrameTimer ekf(ov_core::FramePerformance::current(), &ov_core::FramePerformance::msckf_update_ms);
-  StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+  if (!startup && single_track_step_m > 0 && feature_vec.size() == 1) {
+    auto vars = Hx_order_big;
+    vars.push_back(state->_imu->p());
+    const auto joint = StateHelper::get_marginal_covariance(state, vars);
+    if (!ov_msckf::detail::weight_single_track(joint, Hx_big, res_big, single_track_step_m, R_big)) {
+      if (auto *p = ov_core::FramePerformance::current()) --p->msckf_inliers;
+      feature_vec.clear();
+      return;
+    }
+  }
+  if (startup) startup->inliers = feature_vec.size();
+  StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big, startup);
   if (auto *t = DriftTrace::current()) {
     t->ms_used += feature_vec.size();
     t->update_dim += res_big.rows();

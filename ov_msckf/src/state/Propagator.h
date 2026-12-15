@@ -23,6 +23,7 @@
 #define OV_MSCKF_STATE_PROPAGATOR_H
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -94,6 +95,25 @@ public:
    * @brief Will invalidate the cache used for fast propagation
    */
   void invalidate_cache() { cache_imu_valid = false; }
+
+  /// Opt in only after the first full visual update, never during initialization.
+  void enable_rapid_rotation_noise(bool recovery = false) {
+    rotation_recovery_noise = recovery;
+    rapid_rotation_noise = true;
+    invalidate_cache();
+  }
+
+  /// IMU clock of the last completed visual update. Never count same-clone pairs or new landmarks.
+  void set_rotation_support(double imu_time, size_t inliers) {
+    const double turn = last_rapid_time.load();
+    // Require prompt recovery before increasing the weight of visual updates.
+    // A few late inliers after an extended outage cannot qualify the turn.
+    if (inliers >= 6 && imu_time >= turn && imu_time - turn <= recovery_delay) confirmed_turn = turn;
+    last_supported_time = inliers >= 3 && turn != no_time && confirmed_turn == turn ? imu_time : no_time;
+    invalidate_cache();
+  }
+
+  static constexpr double recovery_delay = 0.12;
 
   /// Calibrated gyro rate at a completed state (IMU time); requires a real bracket, never extrapolates.
   bool measured_angular_rate(const std::shared_ptr<State> &state, double imu_time, Eigen::Vector3d &rate, double &variance);
@@ -225,6 +245,12 @@ public:
   static Eigen::MatrixXd compute_H_Tg(std::shared_ptr<State> state, const Eigen::Vector3d &a_inI);
 
 protected:
+  std::atomic<bool> rapid_rotation_noise{false};
+  static constexpr double no_time = -std::numeric_limits<double>::infinity();
+  std::atomic<bool> rotation_recovery_noise{false};
+  std::atomic<double> last_rapid_time{no_time}, last_supported_time{no_time};
+  double confirmed_turn = no_time;
+
   /**
    * @brief Propagates the state forward using the imu data and computes the noise covariance and state-transition
    * matrix of this interval.
@@ -452,6 +478,7 @@ protected:
 
   // Cache of the last fast propagated state
   std::atomic<bool> cache_imu_valid;
+  double cache_last_rapid_time = no_time;
   double cache_state_time;
   Eigen::MatrixXd cache_state_est;
   Eigen::MatrixXd cache_state_covariance;
