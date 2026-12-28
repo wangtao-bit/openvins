@@ -166,7 +166,8 @@ int main(int argc, char **argv) try {
     else if (option == "--initial-state" && i + 1 < argc) initial_state = argv[++i];
     else throw std::runtime_error("Unknown option: " + option);
   }
-  const bool e19 = argc >= 4 && std::string(argv[3]) == "E19";
+  const bool e20 = argc >= 4 && std::string(argv[3]) == "E20";
+  const bool e19 = e20 || (argc >= 4 && std::string(argv[3]) == "E19");
   const bool stationary = e19 || (argc >= 4 && std::string(argv[3]) == "E18");
   const std::string group = stationary ? "E15" : (argc >= 4 ? argv[3] : "");
   const bool regularized = group == "E10" || group == "E11" || group == "E12" || group == "E13" || group == "E14" || group == "E15";
@@ -176,7 +177,7 @@ int main(int argc, char **argv) try {
   const bool basic = group == "E1" || group == "E1G";
   const bool recovery = basic || group == "E2" || group == "E3" || group == "E4" || early;
   if (argc < 5 || (!recovery && (group.size() != 1 || std::string("ABCD").find(group[0]) == std::string::npos)))
-    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15|E18|E19 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
+    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15|E18|E19|E20 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
   const fs::path root(argv[2]), out(argv[4]);
   auto yaml = std::make_shared<ov_core::YamlParser>(argv[1]);
   ov_core::Printer::setPrintLevel("WARNING");
@@ -189,6 +190,7 @@ int main(int argc, char **argv) try {
   op.use_multi_threading_pubs = op.use_multi_threading_subs = false;
   op.stationary_recovery = stationary && op.stationary_recovery;
   op.stereo_rotation_check = e19 && op.stereo_rotation_check;
+  op.stereo_adaptive_equalization = e20 && op.stereo_adaptive_equalization;
   op.stereo_epipolar_filter = group == "D" || recovery;
   op.stereo_recovery = recovery;
   op.stereo_early_update = early;
@@ -244,7 +246,7 @@ int main(int argc, char **argv) try {
   drift << std::setprecision(17);
   stereo_ab::matches.open(out / "matches.csv");
   stereo_ab::matches << "update_ns,epi_px,fb_px,keep,reproj_px\n" << std::setprecision(17);
-  frames << "update_ns,right_ns,imu_count,observed,over2,undefined,tri_ok,tri_fail,sse,obs,inliers,x,y,z,tracked_rejected,attempted,recovered,recovery_ms,slam_used,added,route,blackout,msckf_candidates,msckf_limit,select_ms,msckf_ms,camera_ms,klt_ms\n" << std::setprecision(17);
+  frames << "update_ns,right_ns,imu_count,observed,over2,undefined,tri_ok,tri_fail,sse,obs,inliers,x,y,z,tracked_rejected,attempted,recovered,recovery_ms,slam_used,added,route,blackout,msckf_candidates,msckf_limit,select_ms,msckf_ms,camera_ms,klt_ms,raw_weight\n" << std::setprecision(17);
   size_t j = 0, measured = 0, begin = start_frame.value_or(0);
   if (!initial_state.empty()) {
     std::ifstream input(initial_state);
@@ -340,7 +342,7 @@ int main(int argc, char **argv) try {
            << ',' << perf.stereo_recovery_attempted << ',' << perf.stereo_recovered << ',' << perf.stereo_recovery_ms
            << ',' << trace.slam_used << ',' << trace.new_used << ',' << trace.route << ',' << drop_right
            << ',' << perf.msckf_candidates << ',' << s.max_msckf_in_update << ',' << perf.feature_select_ms << ',' << perf.msckf_total_ms
-           << ',' << camera_ms << ',' << perf.klt_wall_ms << '\n';
+           << ',' << camera_ms << ',' << perf.klt_wall_ms << ',' << prepared.raw_weight << '\n';
     if (map && pose_ns >= 0) {
       const auto start = cv::getTickCount();
       stereo_ab::MapPose pose{d.timestamp};

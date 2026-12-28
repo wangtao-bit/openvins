@@ -117,6 +117,8 @@ track_frequency: 30.0 # frequency we will perform feature tracking at (in frames
 downsample_cameras: false # will downsample image in half if true
 num_opencv_threads: 4 # -1: auto, 0-1: serial, >1: number of threads
 histogram_method: "HISTOGRAM" # NONE, HISTOGRAM, CLAHE
+# E20 shares the raw-image weight between the two eyes.
+stereo_adaptive_equalization: true
 
 # aruco tag tracker for the system
 # DICT_6X6_1000 from https://chev.me/arucogen/

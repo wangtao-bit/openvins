@@ -27,6 +27,8 @@
 
 namespace ov_core {
 
+class StereoEqualization;
+
 // Private to a single FIFO camera measurement; never contains filter or track state.
 struct PreparedKltFrame {
   std::vector<Eigen::Matrix3d> rotations; // optional previous-to-current camera bearing rotations
@@ -40,6 +42,7 @@ struct PreparedKltFrame {
   bool bidirectional_recovery = false;
   Eigen::Matrix3d R_left_to_right = Eigen::Matrix3d::Identity();
   Eigen::Vector3d t_left_to_right = Eigen::Vector3d::Zero();
+  double raw_weight = 0;
   std::vector<cv::Mat> gray;
   std::vector<std::vector<cv::Mat>> pyramids;
 };
@@ -82,7 +85,8 @@ public:
   void feed_new_camera(const CameraData &message) override { feed_new_camera(message, false); }
 
   /// Use the original full-set geometric fit during bootstrap; the mode is local to this frame.
-  void prepare(const CameraData &message, PreparedKltFrame &out, bool parallel_stereo = false) const;
+  void prepare(const CameraData &message, PreparedKltFrame &out, bool parallel_stereo = false,
+               StereoEqualization *equalization = nullptr) const;
   void feed_new_camera(const CameraData &message, bool filter_failed_lk, PreparedKltFrame *prepared = nullptr);
 
 protected:

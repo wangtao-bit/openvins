@@ -2,6 +2,7 @@
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
 #include "track/TrackKLT.h"
+#include "track/StereoEqualization.h"
 #include "utils/FramePerformance.h"
 #include "utils/quat_ops.h"
 #include <opencv2/imgproc.hpp>
@@ -91,6 +92,30 @@ struct Fixture : TrackKLT {
     check(blackout ? (paired == 0 && unpaired > 0) : paired > 0, "four-image seed acceptance");
   }
 
+  void test_equalized_pixels() {
+    histogram_method = HISTOGRAM;
+    StereoEqualization policy;
+    for (int k = 0; k < 3; ++k) {
+      frame.timestamp = k / 30.;
+      for (int i = 0; i < 2; ++i) {
+        frame.images[i].setTo(144 + 20 * i);
+        frame.images[i].colRange(0, (k == 0 ? 160 : k == 1 ? 96 : 32) + (i ? 16 : -16)).setTo(16);
+      }
+      const auto left_copy = frame.images[0].clone(), right_copy = frame.images[1].clone();
+      prepare(frame, geom, true, &policy);
+      check(std::abs(geom.raw_weight - (1. - k * .5)) < 1e-10, "shared raw weight");
+      for (int i = 0; i < 2; ++i) {
+        cv::Mat expected;
+        cv::equalizeHist(frame.images[i], expected);
+        cv::addWeighted(frame.images[i], geom.raw_weight, expected, 1 - geom.raw_weight, 0, expected);
+        check(!cv::countNonZero(expected != geom.gray[i]), "wrong stereo blend");
+      }
+      check(!cv::countNonZero(frame.images[0] != left_copy) && !cv::countNonZero(frame.images[1] != right_copy), "input modified");
+    }
+    prepare(frame, geom);
+    check(geom.raw_weight == 0, "disabled equalization retained weight");
+  }
+
   void test_topoff() {
     geom.have_stereo_geometry = geom.filter_stereo = geom.recover_stereo = geom.guided_recovery = true;
     geom.rotations.assign(2, Eigen::Matrix3d::Identity());
@@ -121,8 +146,30 @@ struct Fixture : TrackKLT {
   }
 };
 
+static void test_stereo_equalization() {
+  auto image = [](int dark) {
+    cv::Mat m(240, 320, CV_8U, cv::Scalar(120));
+    if (dark) m.colRange(0, dark).setTo(16);
+    return m;
+  };
+  const auto normal = image(32), dark = image(160), mid = image(96), black = image(320);
+  StereoEqualization policy;
+  check(policy.update(0, {normal, normal}) == 0, "bright start");
+  for (int i = 1; i <= 30; ++i)
+    check(policy.update(i / 30., {dark, dark}) == 0, "short occlusion switched equalization");
+  check(policy.update(31 / 30., {dark, dark}) == 1, "persistent shadows did not switch");
+  check(std::abs(policy.update(1.06, {mid, mid}) - 0.5) < 1e-10, "release ramp");
+  check(policy.update(1.09, {normal, normal}) == 0 && policy.update(1.12, {mid, mid}) == 0, "release hysteresis");
+  check(policy.update(2, {black, normal}) == 0 && policy.update(3, {black, black}) == 0, "blackout armed policy");
+  check(policy.update(4, {dark, dark}) == 1 && policy.update(3, {mid, mid}) == 0, "discontinuous clock");
+  check(policy.update(5, {dark, dark}) == 1 && policy.update(5.04, {normal}) == 0 &&
+            policy.update(5.08, {mid, mid}) == 0, "non-stereo reset");
+}
+
 int main() {
+  test_stereo_equalization();
   cv::setNumThreads(1);
+  Fixture(-8, 0).test_equalized_pixels();
   Fixture(-8, 0).test_topoff();
   Fixture(-8, 0).test_rotation_topoff(false);
   Fixture(-8, 0).test_rotation_topoff(true);

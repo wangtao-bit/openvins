@@ -6,8 +6,8 @@ from collections import deque
 from pathlib import Path
 from statistics import median
 
-REGULARIZED = ('E1G', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19')
-MOTION = ('E7', 'E8', 'E9', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19')
+REGULARIZED = ('E1G', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20')
+MOTION = ('E7', 'E8', 'E9', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20')
 EARLY = ('E5', 'E6', *MOTION)
 
 
@@ -61,7 +61,7 @@ def check_regularization(run, group, frames, first_stamp):
             not all(math.isfinite(x) and x >= 0 for x in (sigma, proposed, used))):
         raise ValueError(f'{run}: invalid bias diagnostic')
     applied = int(r['applied'])
-    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group in ("E15", "E18", "E19") else 0.6) and used < proposed):
+    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group in ("E15", "E18", "E19", "E20") else 0.6) and used < proposed):
         raise ValueError(f'{run}: unsupported bias regularization')
     if not applied and used != proposed:
         raise ValueError(f'{run}: changed bias step without regularization')
@@ -79,7 +79,7 @@ def check_backend(run, group, frames):
         at = f'{run}: {f["update_ns"]}'
         if abs(float(d['cam_s']) - int(f['update_ns']) * 1e-9) > 1e-6:
             raise ValueError(f'{at}: backend timestamp mismatch')
-        if group in ('E18', 'E19'):
+        if group in ('E18', 'E19', 'E20'):
             if (int(d['pose_valid']) == 0) != (int(d['pose_stamp_ns']) < 0):
                 raise ValueError(f'{at}: suspended pose and output stamp disagree')
             if int(d['stationary_reset']) and (not int(d['pose_valid']) or float(d['still_s']) < .8):
@@ -166,13 +166,15 @@ def checked_runs(root, groups):
         stamps = [(f['update_ns'], f['right_ns'], f['imu_count'], f.get('blackout', '0')) for f in frames]
         if not init or not stamps or not matches:
             raise ValueError(f'{run}: incomplete replay')
+        if group == 'E20' and any(not 0 <= float(f['raw_weight']) <= 1 for f in frames):
+            raise ValueError(f'{run}: invalid stereo raw weight')
         check_startup(run, group, frames)
         first_stamp = init.splitlines()[0].split()[1].decode()
         changed = check_regularization(run, group, frames, first_stamp)
         prior = (run / 'pre_update.txt').read_bytes() if need_prior else init
         if not prior or prior.splitlines()[0] != init.splitlines()[0]:
             raise ValueError(f'{run}: missing or misaligned pre-update snapshot')
-        treatment = (changed, bool(changed and group in ('E13', 'E14', 'E15', 'E18', 'E19')))
+        treatment = (changed, bool(changed and group in ('E13', 'E14', 'E15', 'E18', 'E19', 'E20')))
         if post.setdefault(treatment, init) != init:
             raise ValueError(f'{run}: inconsistent state after identical first-update treatment')
         if reference is None:
@@ -254,6 +256,7 @@ def stats(name, group, sequences, matches):
                 early_used=int(total('early_used')) if 'early_used' in frames[0] else '',
                 early_gate_rejected=int(total('early_gate_rejected')) if 'early_gate_rejected' in frames[0] else '',
                 motion_recoveries=int(total('recovery')) if 'recovery' in frames[0] else '',
+                raw_blend_frames=sum(float(f.get('raw_weight', 0)) > 0 for f in frames),
                 startup_applied=sum(seq[0].get('startup_applied', 0) for seq in sequences),
                 temporal_msckf=int(total('temporal_msckf')) if 'temporal_msckf' in frames[0] else '',
                 blackouts=gaps, reached10=len(delays), median_frames10=median(delays) if delays else '',

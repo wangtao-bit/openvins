@@ -273,9 +273,10 @@ void VioManager::feed_measurement_simulation(double timestamp, const std::vector
   do_feature_propagate_update(message);
 }
 
-void VioManager::prepare_ordered_camera(const ov_core::CameraData &message, PreparedKltFrame &out) const {
+void VioManager::prepare_ordered_camera(const ov_core::CameraData &message, PreparedKltFrame &out) {
   // Only used by the ordered real-camera KLT pipeline (no simulated tracker replacement).
-  std::static_pointer_cast<TrackKLT>(trackFEATS)->prepare(message, out, true);
+  auto *equalization = params.stereo_adaptive_equalization ? &stereo_equalization : nullptr;
+  std::static_pointer_cast<TrackKLT>(trackFEATS)->prepare(message, out, true, equalization);
 }
 
 void VioManager::finish_stationary_check(const CameraData &message, bool zupt) {

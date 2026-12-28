@@ -22,6 +22,7 @@
 #include "utils/ConsoleLanguage.h"
 #include "utils/FramePerformance.h"
 #include "TrackKLT.h"
+#include "StereoEqualization.h"
 #include "TemporalStereoMerge.h"
 #include <unordered_set>
 #include <condition_variable>
@@ -169,8 +170,11 @@ struct TrackKLT::ReplenishLane {
   StereoPartner worker;  // joins before other members are destroyed; tasks own their data
 };
 
-void TrackKLT::prepare(const CameraData &message, PreparedKltFrame &out, bool parallel_stereo) const {
+void TrackKLT::prepare(const CameraData &message, PreparedKltFrame &out, bool parallel_stereo,
+                       StereoEqualization *equalization) const {
   const size_t count = message.images.size();
+  // A reused frame may still hold shallow raw-image headers from a NONE pass.
+  out.gray.clear();
   out.gray.resize(count);
   out.pyramids.resize(count);
   // Each eye owns its output. Only the caller records wall time and publishes the completed pair.
@@ -187,10 +191,20 @@ void TrackKLT::prepare(const CameraData &message, PreparedKltFrame &out, bool pa
     }
   };
   FrameTimer prep(FramePerformance::current(), &FramePerformance::preprocess_ms, "preprocess");
+  out.raw_weight = equalization && histogram_method == HistogramMethod::HISTOGRAM
+                       ? equalization->update(message.timestamp, message.images) : 0.;
   for_each_eye([&](size_t i) {
     auto &img = out.gray[i];
-    if (histogram_method == HistogramMethod::HISTOGRAM) cv::equalizeHist(message.images[i], img);
-    else if (histogram_method == HistogramMethod::CLAHE) cv::createCLAHE(10.0, cv::Size(8, 8))->apply(message.images[i], img);
+    if (histogram_method == HistogramMethod::HISTOGRAM) {
+      const auto &raw = message.images[i];
+      if (out.raw_weight == 1.) {
+        raw.copyTo(img);
+      } else {
+        cv::equalizeHist(raw, img);
+        if (out.raw_weight > 0)
+          cv::addWeighted(raw, out.raw_weight, img, 1. - out.raw_weight, 0, img);
+      }
+    } else if (histogram_method == HistogramMethod::CLAHE) cv::createCLAHE(10.0, cv::Size(8, 8))->apply(message.images[i], img);
     else img = message.images[i];
   });
   prep.stop();

@@ -409,6 +409,7 @@ struct VioManagerOptions {
 
   /// Check new and tracked pairs in the fixed-calibration ordered stereo pipeline.
   bool stereo_epipolar_filter = false;
+  bool stereo_adaptive_equalization = false;
   bool stereo_recovery = false;
   bool stereo_rotation_patch = false;
   double single_track_step_m = 0; // disable the single-feature MSCKF guard by default
@@ -549,6 +550,10 @@ struct VioManagerOptions {
         printf(RED "\t- CLAHE\n" RESET);
         std::exit(EXIT_FAILURE);
       }
+      parser->parse_config("stereo_adaptive_equalization", stereo_adaptive_equalization, false);
+      if (stereo_adaptive_equalization && (!use_klt || !use_stereo || state_options.num_cameras != 2 ||
+                                           histogram_method != ov_core::TrackBase::HISTOGRAM))
+        throw std::runtime_error("stereo_adaptive_equalization requires two stereo KLT cameras with HISTOGRAM");
       parser->parse_config("knn_ratio", knn_ratio);
       parser->parse_config("track_frequency", track_frequency);
     }

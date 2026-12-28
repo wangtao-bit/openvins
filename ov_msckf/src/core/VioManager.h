@@ -33,6 +33,7 @@
 
 #include "VioManagerOptions.h"
 #include "StereoMotion.h"
+#include "track/StereoEqualization.h"
 #include "StereoRotationCheck.h"
 #include "StationaryRecovery.h"
 #include "StartupBiasGuard.h"
@@ -95,7 +96,7 @@ public:
                                size_t pending_pairs = 0) {
     track_image_and_update(message, prepared, pending_pairs);
   }
-  void prepare_ordered_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame &out) const;
+  void prepare_ordered_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame &out);
 
   /**
    * @brief Feed function for a synchronized simulated cameras
@@ -212,6 +213,7 @@ protected:
 
   /// Manager parameters
   VioManagerOptions params;
+  ov_core::StereoEqualization stereo_equalization;
 
   /// Our master state object :D
   std::shared_ptr<State> state;
