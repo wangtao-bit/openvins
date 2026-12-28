@@ -97,8 +97,11 @@ stereo_motion_recovery: true
 slam_recovery_budget_m: 0.02
 # E8: bounded extra IMU process variance above 4 rad/s, after initialization.
 rapid_rotation_noise: true
+# E19 requires repeated visual rotation disagreement for extra gyro uncertainty.
+stereo_rotation_check: true
 # E11: experimental post-turn acceleration uncertainty with recent visual support.
 rotation_recovery_noise: false
+stationary_recovery: true # ordered fixed stereo only, suspend unsupported poses and recover at verified rest
 # E10: protect the first sparse dynamic MSCKF bias update before state injection.
 startup_bias_regularization: true
 startup_bias_min_step: 0.40 # E15: trigger only on large sparse startup steps, m/s^2

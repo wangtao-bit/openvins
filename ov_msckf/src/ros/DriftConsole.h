@@ -12,6 +12,10 @@ inline std::string drift_summary(const DriftTrace &t, const ov_core::FramePerfor
   std::ostringstream o;
   o << std::fixed << "【漂移诊断】帧=" << frame << " 图像时间=" << std::setprecision(6) << r.timestamp << " 秒 " << t.route
     << "；图像队列=" << static_cast<size_t>(r.queue_size) << " 对，排队=" << std::setprecision(1) << r.queue_wait_ms << " 毫秒";
+  if (t.imu_change == 1) o << "，IMU 积分周期变化（来源待核实）";
+  if (t.imu_change == 2) o << "，IMU 标定计数变化";
+  if (!t.pose_valid) o << "，已停发位姿，以下仅为内部估计";
+  if (t.stationary_reset) o << "，双目与 IMU 确认静止后恢复相对定位";
   const auto &s = t.snap[DriftTrace::End];
   if (!std::isnan(s.stamp)) {
     o << std::setprecision(3) << "；位置=(" << s.p[0] << ',' << s.p[1] << ',' << s.p[2] << ") 米，速度="

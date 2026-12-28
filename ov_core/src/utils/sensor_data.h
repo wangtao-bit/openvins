@@ -42,6 +42,10 @@ struct ImuData {
   /// Accelerometer reading, linear acceleration (m/s^2)
   Eigen::Matrix<double, 3, 1> am;
 
+  /// Optional PX4 SensorCombined metadata. Zero integration times mean unavailable.
+  unsigned gyro_dt_us = 0, accel_dt_us = 0;
+  unsigned gyro_cal = 0, accel_cal = 0;
+
   /// Sort function to allow for using of STL containers
   bool operator<(const ImuData &other) const { return timestamp < other.timestamp; }
 };

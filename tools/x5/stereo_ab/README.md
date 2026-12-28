@@ -1,5 +1,7 @@
 # X5 双目匹配离线对照
 
+高速转动后的首尾偏差和相邻位姿对照见 [E19 验证报告](E19_REPORT.md)。静止恢复和 IMU 标定对照见 [E18 验证报告](E18_REPORT.md)。本次长包由板端 E17 录制，E18 与 E19 均在本机离线验证。
+
 先读 [E16 优化方案与论文详解](E16_OPTIMIZATION.md) 和[当前板端操作](../E16_DEPLOYMENT.md)。历史报告按实验日期原样保留，其中的旧版板端路径在 2026 年 12 月 15 日清理后已失效。复测 E16 使用 E16 源码和配置，离线程序的高速前端参数组名仍为 `E15`。
 
 在本机仓库根目录执行。需要 C++17、CMake、Ninja、Ceres、OpenCV（含 aruco）、Boost 和 Python 3。这个目标不依赖 ROS，不替换板端程序。
@@ -11,7 +13,7 @@ cmake --build /tmp/ov-ab-native -j3
 ctest --test-dir /tmp/ov-ab-native --output-on-failure
 ```
 
-输入为同一目录下的 `cam0/<纳秒>.bmp`、`cam1/<纳秒>.bmp` 和 `imu0.csv`（首行表头，之后为时间戳 ns、三轴角速度 rad/s、三轴加速度 m/s²）。按时间排序后一一配对，左右帧数不同或时间差超过 1 ms 时拒绝运行。按左图时间加标定时差送入 IMU，跳过 IMU 范围外的图像。以下示例中，只有 20:21 的录制方向相对当前标定旋转了 180°，因此两目都要转正。
+输入为同一目录下的 `cam0/<纳秒>.bmp`、`cam1/<纳秒>.bmp` 和 `imu0.csv`（首行表头，之后为时间戳 ns、三轴角速度 rad/s、三轴加速度 m/s²）。可以在七列之后按顺序追加 `gyro_dt_us,accel_dt_us,gyro_cal,accel_cal`，表头需带这四个列名。前两列是 PX4 陀螺仪和加速度计的积分周期（微秒），后两列为相应标定计数。旧七列文件仍可回放，无法据此识别积分周期或计数变化。按时间排序后一一配对，左右帧数不同或时间差超过 1 ms 时拒绝运行。按左图时间加标定时差送入 IMU，跳过 IMU 范围外的图像。以下示例中，只有 20:21 的录制方向相对当前标定旋转了 180°，因此两目都要转正。
 
 ```bash
 set -e
@@ -27,7 +29,7 @@ done
 python3 tools/x5/stereo_ab/compare.py "$out/202132" "$out/204321" -o "$out/summary.csv"
 ```
 
-各组同步补点，OpenCV 和动态初始化求解器都设为单线程，初始化期间前端均按 A 运行。从首次 `initialized()` 成立的下一帧开始统计。`pre_update.txt` 和 `init.txt` 分别记录首次完整视觉更新前和更新后的时刻、IMU 状态、历史位姿和协方差。含 E1G 或 E10～E15 时，各组必须有完全相同的更新前记录，更新后的记录在同样处理的组内仍须一致。所有对照都检查逐帧时间戳、遮挡标记和 IMU 进度。动态初始化可能存在浮点末位差异，校验失败时检查并重跑对应组。重复运行会覆盖该组输出。
+各组同步补点，OpenCV 和动态初始化求解器都设为单线程，初始化期间前端均按 A 运行。从首次 `initialized()` 成立的下一帧开始统计。`pre_update.txt` 和 `init.txt` 分别记录首次完整视觉更新前和更新后的时刻、IMU 状态、历史位姿和协方差。含 E1G、E10～E15、E18 或 E19 时，各组必须有完全相同的更新前记录，更新后的记录在同样处理的组内仍须一致。所有对照都检查逐帧时间戳、遮挡标记和 IMU 进度。动态初始化可能存在浮点末位差异，校验失败时检查并重跑对应组。重复运行会覆盖该组输出。
 
 ## 双目恢复对照
 
@@ -108,6 +110,8 @@ python3 -B tools/x5/stereo_ab/check_live.py "$run" --details
 python3 -B tools/x5/stereo_ab/check_live.py "$run" --gyro 0 --json
 ```
 
+默认严格核对每条应发位姿。只有当同一轮节点退出统计明确写出“跳过过期实时帧”时，才能用 `--expected-skips N` 指定整轮精确数量，默认 0。该值不随 `--start` 或 `--stop` 改变。保护停发单独统计，不计入过期帧。JSON 的 `protection_recorded` 为 `false` 表示旧日志缺少保护字段。
+
 默认筛选传播峰值角速度至少 4 rad/s 的已发布帧。`--start` 包含起点，`--stop` 不含终点，按首对图像起算秒数。`--details` 显示没有跨帧视觉支持的各帧和 MSCKF 轨迹去向。过短、几何病态、深度异常和三角化成功合计等于候选数。基线、优化、门限和同时刻内点属于三角化成功之后的阶段。加计零偏变化量取相邻发布帧的估计之差，即使上一帧角速度低于门限也会使用它。这个数不能给出真实零偏。
 
 同时显示同一时间窗内不限角速度的空档总帧数 `window_missing` 和最长连续段 `window_longest`。后者给出日志帧号、帧数和首尾图像时间差，单帧时间差为零。没有空档时为 `null`。零速更新和未发布帧会打断连续段。可借此发现急转之前的遮挡。若所选时间窗完全没有高速帧，使用 `--gyro 0`。
@@ -133,9 +137,13 @@ python3 tools/x5/stereo_ab/compare.py "$out/shake" -o "$out/shake/summary.csv"
 
 也可用 `--start-frame N` 错开图像起点，同时保留此前的 IMU 历史。`N` 是配对后从 0 开始的相机帧号，不一定是原包左图帧号；不能与 `--initial-state` 同用。不同起点分目录运行，同一起点的各组使用相同参数。比较轨迹时使用相同的参考帧和相同的有效时刻；同时检查高速段内的相对位移，避免把进入高速段前的差异当成高速段新增漂移。
 
-回放按组覆盖开关，无需改 YAML。`config/x5_fc_rt` 采用 E15。切回本次 E10 基线需同时设 `stereo_rotation_patch: false`、`single_track_step_m: 0.0`、`startup_bias_sigma: 0.10`、`startup_bias_min_step: 0.60`，其余配置保持不变。再关闭 `startup_bias_regularization` 可复现 E8。E11 的 `rotation_recovery_noise` 在 E15 中关闭。
+`E18` 和 `E19` 沿用 `E15` 的高速前端，并读取 `stationary_recovery` 设置。当前 `config/x5_fc_rt` 已开启，早于 E18 的回放组强制关闭。用相同的配置和输入分别跑 `E15`、`E18` 即可隔离此项改动。`drift.csv` 的 `pose_valid=0` 表示暂停输出，`imu_change` 的 0、1、2 分别表示无事件、积分时序变化、标定计数变化。`stationary_reset=1` 表示双目和 IMU 确认静止后完成局部恢复。`unsupported_s` 和 `still_s` 分别记录缺少有效约束、连续静止的时间。有效约束包含跨帧 MSCKF、已使用的 SLAM 地标或零速更新。
 
-含 E3 至 E15 任一组的对照要求各组均使用新版 `drift.csv`。汇总脚本检查时间、逐阶段计数及保护帧实际修正量，超限时报错。`max_new_step_m` 是全段 `new_landmarks` 相对 `slam`（没有该阶段时取 `msckf`）的位置差最大值，包含未保护帧，并非定位误差。`guarded_frames` 统计保护帧数，`limited` 和 `jump_rejected` 分别统计降权后接收和超预算拒绝的地标数。`active_mean_ms` 不含补点的匹配和跨帧校验，不能当作整帧耗时。
+`E19` 额外读取 `stereo_rotation_check`。X5 随包配置开启，旧配置缺少该项时默认关闭，`E18` 及更早的组强制关闭。需要 `rapid_rotation_noise` 和固定标定的有序双目跟踪。用同一份 X5 配置和输入分别跑 `E18` 和 `E19` 即可隔离这项改动。`drift.csv` 的 `rotation_points`、`rotation_inliers`、`rotation_cells` 分别记录候选点、重投影内点和内点覆盖的网格数。`rotation_residual_deg` 为拟合的旋转差角度。`rotation_disagreement=1` 表示近期有多帧分歧达到门限，只有传播角速度超过 4 rad/s 的部分才增加陀螺仪过程噪声。
+
+历史回放按组覆盖开关。切回本次 E10 基线需同时设 `stereo_rotation_patch: false`、`single_track_step_m: 0.0`、`startup_bias_sigma: 0.10`、`startup_bias_min_step: 0.60`，其余配置保持不变。再关闭 `startup_bias_regularization` 可复现 E8。E11 的 `rotation_recovery_noise` 在 E15 中关闭。
+
+含 E3 至 E15、E18 或 E19 任一组的对照要求各组均使用新版 `drift.csv`。汇总脚本检查时间、逐阶段计数及保护帧实际修正量，超限时报错。`max_new_step_m` 是全段 `new_landmarks` 相对 `slam`（没有该阶段时取 `msckf`）的位置差最大值，包含未保护帧，并非定位误差。`guarded_frames` 统计保护帧数，`limited` 和 `jump_rejected` 分别统计降权后接收和超预算拒绝的地标数。`active_mean_ms` 不含补点的匹配和跨帧校验，不能当作整帧耗时。
 
 在 `drift.csv` 中按顺序检查 MSCKF 特征，以下阈值对应 X5 默认三维三角化配置：
 

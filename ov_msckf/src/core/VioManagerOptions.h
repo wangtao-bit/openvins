@@ -417,8 +417,12 @@ struct VioManagerOptions {
   bool stereo_early_update = false;
   bool stereo_motion_recovery = false;
   bool rapid_rotation_noise = false;
+  /// Check sustained stereo/gyro disagreement before increasing rapid-turn gyro uncertainty.
+  bool stereo_rotation_check = false;
   /// Extend acceleration uncertainty after a turn while visual support is fresh.
   bool rotation_recovery_noise = false;
+  /// Monitor ordered fixed-calibration stereo and recover only at verified rest.
+  bool stationary_recovery = false;
   /// Experimental one-shot regularization of an anomalous dynamic startup.
   bool startup_bias_guard = false;
   /// Regularize a large, weakly supported first MSCKF bias step before injection.
@@ -498,7 +502,9 @@ struct VioManagerOptions {
         throw std::runtime_error("stereo_early_update requires stereo KLT with stereo_epipolar_filter");
       parser->parse_config("stereo_motion_recovery", stereo_motion_recovery, false);
       parser->parse_config("rapid_rotation_noise", rapid_rotation_noise, false);
+      parser->parse_config("stereo_rotation_check", stereo_rotation_check, false);
       parser->parse_config("rotation_recovery_noise", rotation_recovery_noise, false);
+      parser->parse_config("stationary_recovery", stationary_recovery, false);
       parser->parse_config("startup_bias_guard", startup_bias_guard, false);
       parser->parse_config("startup_bias_regularization", startup_bias_regularization, false);
       parser->parse_config("startup_bias_min_step", startup_bias_min_step, false);

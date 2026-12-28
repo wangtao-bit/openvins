@@ -47,6 +47,10 @@ struct DriftTrace {
   int early_gate = 0, motion_points = 0, motion_inliers = 0, motion_cells = 0;
   double early_gate_peak = 0, motion_speed = na, motion_error = na, velocity_sigma = na, motion_range = na, recovery_sigma = 0;
   double peak_new_step = 0;
+  int pose_valid = 1, imu_change = 0, stationary_reset = 0;
+  double unsupported_s = 0, still_s = 0;
+  int rotation_points = 0, rotation_inliers = 0, rotation_cells = 0, rotation_disagreement = 0;
+  double rotation_residual_deg = 0;
   int angle_count = 0;
   double angle_sum = 0;
   double mean_anchor_angle() const { return angle_count ? angle_sum / angle_count : na; }
@@ -100,7 +104,8 @@ struct DriftTrace {
          ",occupied_cells_left,occupied_cells_right,triangulated_count,triangulation_bad_condition,reprojection_tested,reprojection_passed,msckf_update_count,update_dimension,anchor_angle_n,mean_max_anchor_angle_deg"
          ",tri_low_angle,tri_low_angle_mono,tri_bad_depth,refine_bad_depth,refine_low_baseline,ms_gate_rejected,slam_guard,slam_limited,slam_jump_rejected,slam_peak_proposed_m"
          ",early_candidates,early_used,temporal_msckf,early_gate_rejected,early_reject_peak_ratio,motion_points,motion_inliers,motion_cells"
-         ",motion_speed_mps,motion_disagreement_mps,velocity_sigma_mps,motion_depth_ratio,recovery_sigma_mps\n";
+         ",motion_speed_mps,motion_disagreement_mps,velocity_sigma_mps,motion_depth_ratio,recovery_sigma_mps,pose_valid,imu_change,stationary_reset,unsupported_s,still_s"
+         ",rotation_points,rotation_inliers,rotation_cells,rotation_residual_deg,rotation_disagreement\n";
   }
   void write(std::ostream &o, size_t frame, double cam, long long pose_ns) const {
     o << frame << ',' << cam << ',' << pose_ns << ',' << route << ',' << zero << ',' << chi << ',' << chi_limit << ',' << speed << ',' << speed_limit
@@ -117,7 +122,9 @@ struct DriftTrace {
       << ',' << guarded << ',' << limited << ',' << rejected_jump << ',' << peak_new_step
       << ',' << early_candidates << ',' << early_used << ',' << temporal_msckf << ',' << early_gate << ',' << early_gate_peak
       << ',' << motion_points << ',' << motion_inliers << ',' << motion_cells << ',' << motion_speed << ',' << motion_error
-      << ',' << velocity_sigma << ',' << motion_range << ',' << recovery_sigma << '\n';
+      << ',' << velocity_sigma << ',' << motion_range << ',' << recovery_sigma
+      << ',' << pose_valid << ',' << imu_change << ',' << stationary_reset << ',' << unsupported_s << ',' << still_s
+      << ',' << rotation_points << ',' << rotation_inliers << ',' << rotation_cells << ',' << rotation_residual_deg << ',' << rotation_disagreement << '\n';
   }
 };
 } // namespace ov_msckf

@@ -114,6 +114,11 @@ public:
    */
   bool try_update(std::shared_ptr<State> state, double timestamp);
 
+  void reset_history() {
+    last_zupt_state_timestamp = 0;
+    last_zupt_count = 0;
+  }
+
 protected:
   /// Options used during update (chi2 multiplier)
   UpdaterOptions _options;

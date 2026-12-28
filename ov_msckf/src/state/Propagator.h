@@ -103,6 +103,12 @@ public:
     invalidate_cache();
   }
 
+  /// Also bound fast predictions if the camera stream stops during a turn.
+  void set_rotation_disagreement(bool active, double imu_end = 0.) {
+    const double deadline = active ? imu_end + .05 : no_time;
+    if (rotation_disagreement_until.exchange(deadline) != deadline) invalidate_cache();
+  }
+
   /// IMU clock of the last completed visual update. Never count same-clone pairs or new landmarks.
   void set_rotation_support(double imu_time, size_t inliers) {
     const double turn = last_rapid_time.load();
@@ -248,6 +254,7 @@ protected:
   std::atomic<bool> rapid_rotation_noise{false};
   static constexpr double no_time = -std::numeric_limits<double>::infinity();
   std::atomic<bool> rotation_recovery_noise{false};
+  std::atomic<double> rotation_disagreement_until{no_time};
   std::atomic<double> last_rapid_time{no_time}, last_supported_time{no_time};
   double confirmed_turn = no_time;
 

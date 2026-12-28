@@ -32,6 +32,9 @@
 #include <opencv2/opencv.hpp>
 
 #include "Grider_FAST.h"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include "GridFast.h"
+#endif
 #include "utils/opencv_lambda_body.h"
 
 namespace ov_core {
@@ -123,10 +126,15 @@ public:
 
                       // Extract FAST features for this part of the image
                       std::vector<cv::KeyPoint> pts_new;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                      detail::grid_fast(img(img_roi), pts_new, threshold, nonmaxSuppression);
+#else
                       cv::FAST(img(img_roi), pts_new, threshold, nonmaxSuppression);
+#endif
 
                       // Now lets get the top number from this
-                      std::sort(pts_new.begin(), pts_new.end(), Grider_FAST::compare_response);
+                      std::sort(pts_new.begin(), pts_new.end(),
+                                [](const cv::KeyPoint &a, const cv::KeyPoint &b) { return a.response > b.response; });
 
                       // Append the "best" ones to our vector
                       // Note that we need to "correct" the point u,v since we extracted it in a ROI
@@ -172,7 +180,11 @@ public:
     }
 
     // Finally get sub-pixel for all extracted features
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    detail::refine_grid_points(img, pts_refined, win_size, zero_zone, term_crit);
+#else
     cv::cornerSubPix(img, pts_refined, win_size, zero_zone, term_crit);
+#endif
 
     // Save the refined points!
     for (size_t i = 0; i < pts.size(); i++) {

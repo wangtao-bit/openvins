@@ -34,6 +34,11 @@ using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
 
+void StateHelper::add_bias_uncertainty(const std::shared_ptr<State> &state, double gyro_sigma, double accel_sigma) {
+  state->_Cov.diagonal().segment<3>(state->_imu->bg()->id()).array() += gyro_sigma * gyro_sigma;
+  state->_Cov.diagonal().segment<3>(state->_imu->ba()->id()).array() += accel_sigma * accel_sigma;
+}
+
 void StateHelper::add_velocity_uncertainty(const std::shared_ptr<State> &state, const Eigen::Vector3d &sigma) {
   // PSD addition, not a covariance reset. The next normal propagation transfers
   // this uncertainty to the new clone. No changes to past clones, FEJ or means.

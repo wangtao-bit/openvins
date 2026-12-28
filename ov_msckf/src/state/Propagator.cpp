@@ -38,7 +38,7 @@ namespace {
 // Above 4 rad/s add bounded independent process variance to the two driving
 // noises before G Q G^T. Keep the bias random walks and sampled rate unchanged.
 void add_rotation_noise(Eigen::Matrix<double, 12, 12> &Qc, const Eigen::Vector3d &w, const Eigen::Vector3d &a,
-                        double dt, double stamp, double support_time, double &last_rapid) {
+                        double dt, double stamp, double support_time, double &last_rapid, bool disagreement) {
   if (!(dt > 0.0) || !std::isfinite(stamp)) return;
   if (stamp < last_rapid) last_rapid = -std::numeric_limits<double>::infinity();
   const double excess = std::min(w.norm(), 20.0) - 4.0;
@@ -54,7 +54,9 @@ void add_rotation_noise(Eigen::Matrix<double, 12, 12> &Qc, const Eigen::Vector3d
     return;
   }
   last_rapid = stamp;
-  const double gyro = 0.001 * excess;                          // rad/s/sqrt(Hz)
+  // E19: at 14 rad/s and 30 Hz the additional per-axis rotation sigma
+  // rises from ~0.10 to ~0.37 deg during sustained visual disagreement.
+  const double gyro = (disagreement ? 0.0035 : 0.001) * excess; // rad/s/sqrt(Hz)
   const double accel = 0.0005 * excess * std::min(a.norm(), 40.0); // m/s^2/sqrt(Hz)
   Qc.block<3, 3>(0, 0).diagonal().array() += gyro * gyro / dt;
   Qc.block<3, 3>(3, 3).diagonal().array() += accel * accel / dt;
@@ -315,7 +317,8 @@ bool Propagator::fast_state_propagate(std::shared_ptr<State> state, double times
     Qc.block(9, 9, 3, 3) = _noises.sigma_ab_2 * dt * Eigen::Matrix3d::Identity();
     if (rapid_rotation_noise)
       add_rotation_noise(Qc, w_hat, a_hat, dt, data_plus.timestamp,
-                         rotation_recovery_noise ? last_supported_time.load() : no_time, cache_last_rapid_time);
+                         rotation_recovery_noise ? last_supported_time.load() : no_time, cache_last_rapid_time,
+                         data_plus.timestamp <= rotation_disagreement_until.load());
     Qd = G * Qc * G.transpose();
     Qd = 0.5 * (Qd + Qd.transpose());
     cache_state_covariance = F * cache_state_covariance * F.transpose() + Qd;
@@ -557,7 +560,8 @@ void Propagator::predict_and_compute(std::shared_ptr<State> state, const ov_core
   if (rapid_rotation_noise) {
     double last = last_rapid_time.load();
     add_rotation_noise(Qc, w_hat_avg, a_hat_avg, dt, data_plus.timestamp,
-                       rotation_recovery_noise ? last_supported_time.load() : no_time, last);
+                       rotation_recovery_noise ? last_supported_time.load() : no_time, last,
+                       data_plus.timestamp <= rotation_disagreement_until.load());
     last_rapid_time = last;
   }
 

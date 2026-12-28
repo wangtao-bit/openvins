@@ -45,6 +45,14 @@ class CheckLiveTest(unittest.TestCase):
         self.assertEqual(self.run_summary(start=1, stop=3)['n'], 2)
         self.assertEqual(self.run_summary(gyro=0)['n'], 6)
 
+    def test_published_clone_warmup(self):
+        self.drift[2]['route'] = '等待历史位姿'
+        r = self.run_summary(gyro=0)
+        self.assertEqual((r['n'], r['window_missing'], r['window_longest']['frames']), (6, 3, 2))
+        self.drift[2]['route'] = '未知分支'
+        with self.assertRaisesRegex(ValueError, '处理分支'):
+            self.run_summary(gyro=0)
+
     def test_full_window_includes_slow_frames_and_respects_time_limits(self):
         self.drift[3]['prop_max_gyro_radps'] = 'nan'
         r = self.run_summary()
@@ -61,6 +69,39 @@ class CheckLiveTest(unittest.TestCase):
         r = self.run_summary(gyro=0)
         self.assertEqual(r['window_missing'], r['missing'])
         self.assertEqual(r['window_longest'], dict(first=4, last=5, frames=2, span_ms=1000))
+
+    def test_expected_skips_must_match_the_entire_run(self):
+        self.pubs.pop(1)
+        with self.assertRaisesRegex(ValueError, '缺少位姿发布记录'):
+            self.run_summary()
+        for count in (-1, 2):
+            with self.assertRaisesRegex(ValueError, '跳过帧数'):
+                self.run_summary(expected_skips=count)
+        r = self.run_summary(expected_skips=1, gyro=0)
+        self.assertFalse(r['protection_recorded'])
+        self.assertEqual(r['skipped_stamps_ns'], [1002])
+        self.assertEqual((r['n'], r['window_longest']['frames']), (5, 2))
+        self.assertEqual(self.run_summary(expected_skips=1, start=4)['skipped_stamps_ns'], [1002])
+
+    def test_suspension_and_reset_are_counted_before_pose_and_gyro_filters(self):
+        for d in self.drift:
+            d.update(pose_valid=1, imu_change=0, stationary_reset=0)
+        self.drift[1].update(landmarks_added=3, imu_change=2)
+        self.drift[2].update(pose_valid=0, imu_change=1)
+        self.drift[3].update(stationary_reset=1)
+        with self.assertRaisesRegex(ValueError, '停发标记'):
+            self.run_summary()
+        self.pairs[2]['pose_stamp_ns'] = self.drift[2]['pose_stamp_ns'] = -1
+        self.pubs.pop(1)
+        r = self.run_summary()
+        self.assertTrue(r['protection_recorded'])
+        self.assertEqual((r['suspended_frames'], r['imu_timing_changes'], r['imu_calibration_changes'], r['stationary_resets']),
+                         (1, 1, 1, 1))
+        self.assertEqual(r['missing'], 2)  # A new landmark alone does not constrain motion.
+        cut = self.run_summary(start=3)
+        self.assertEqual((cut['suspended_frames'], cut['imu_timing_changes'], cut['stationary_resets']), (0, 0, 1))
+        with self.assertRaisesRegex(ValueError, '停发 1 帧'):
+            self.run_summary(start=2, stop=3)
 
     def test_missing_measurements_are_not_zero(self):
         self.drift[1].update(prop_max_gyro_radps='nan', triangulated_count=0, tri_bad_depth=0)

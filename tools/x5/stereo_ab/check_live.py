@@ -42,10 +42,13 @@ def missing_row(f, d):
                 other_post_gate=other, same_clone=used)
 
 
-def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False):
+def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False, expected_skips=0):
     """Seconds are relative to the first received pair. End is exclusive."""
     if not (math.isfinite(start) and 0 <= start < stop and math.isfinite(gyro) and gyro >= 0):
         raise ValueError('需要 0 ≤ 起点 < 终点，角速度门限必须为非负有限数')
+    if expected_skips < 0:
+        raise ValueError('退出统计的跳过帧数必须非负')
+    skipped_stamps = []
     pubs = {}
     last, last_stamp = -math.inf, -1
     for pub in read_csv(folder/'frames.csv.publish.csv'):
@@ -62,6 +65,7 @@ def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False):
     missing_rows, imu_gap_rows = [], []
     prev_bias = peak_step = None
     window_run = window_missing = 0
+    protection = dict(suspended_frames=0, imu_timing_changes=0, imu_calibration_changes=0, stationary_resets=0)
     window_longest = None
     last_stamp = -1
     pairs = read_csv(folder/'frames.csv')
@@ -79,6 +83,18 @@ def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False):
         prev_cam = cam
         if base is None:
             base = cam
+        inside = start <= cam - base < stop
+        valid, event, reset = (int(d.get(k, default)) for k, default in
+                               [('pose_valid', 1), ('imu_change', 0), ('stationary_reset', 0)])
+        if valid not in (0, 1) or event not in (0, 1, 2) or reset not in (0, 1):
+            raise ValueError(f'第 {frame} 帧保护状态无效')
+        if not valid and (stamp >= 0 or reset):
+            raise ValueError(f'第 {frame} 帧停发标记与位姿记录或恢复事件冲突')
+        if inside:
+            protection['suspended_frames'] += 1 - valid
+            protection['imu_timing_changes'] += event == 1
+            protection['imu_calibration_changes'] += event == 2
+            protection['stationary_resets'] += reset
         if stamp < 0:
             run, prev_pub = 0, None
             prev_bias = None
@@ -89,17 +105,24 @@ def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False):
         last_stamp = stamp
         end = pubs.pop(stamp, None)
         if end is None:
-            raise ValueError(f'缺少位姿发布记录 {stamp}')
+            # The ordered publisher replaces a pending pose when its consumer lags.
+            # Only accept the exact whole-run count independently recorded at exit.
+            if len(skipped_stamps) >= expected_skips:
+                raise ValueError(f'缺少位姿发布记录 {stamp}')
+            skipped_stamps.append(stamp)
+            run = window_run = 0
+            prev_bias = prev_pub = None
+            continue
         speed = float(d['prop_max_gyro_radps'])
         if speed < 0:
             raise ValueError('传播角速度模长不能为负数')
-        inside = start <= cam - base < stop
-        if d['route'] not in ('视觉分支', '零速分支'):
+        if d['route'] not in ('视觉分支', '零速分支', '等待历史位姿'):
             raise ValueError('已发布帧的处理分支无法识别')
+        # During clone warmup, poses may be published before visual updates begin.
         # A ZUPT is a separate constraint. Check the complete time window before
         # filtering by gyro so an occlusion before a turn cannot go unnoticed.
         used = int(d['temporal_msckf'])
-        missing = d['route'] == '视觉分支' and used+int(d['slam_used'])+int(d['landmarks_added']) == 0
+        missing = d['route'] == '视觉分支' and used+int(d['slam_used']) == 0
         if inside and not math.isfinite(speed):
             no_gyro += 1
         if inside and missing:
@@ -160,6 +183,10 @@ def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False):
         attempts += ok + int(d['tri_bad_depth']) + int(d['triangulation_bad_condition'])
     if pubs:
         raise ValueError('存在未配对的位姿记录，请确认三个日志属于同一次定位')
+    if len(skipped_stamps) != expected_skips:
+        raise ValueError('缺失的发布记录数与退出统计的跳过帧数不符')
+    if not selected and protection['suspended_frames']:
+        raise ValueError(f"时间窗内停发 {protection['suspended_frames']} 帧，没有符合条件的已发布帧")
     if not selected:
         raise ValueError('没有符合条件的已发布帧，请检查时间窗或用 --gyro 0 查看全部位姿')
     extra = dict(missing_rows=missing_rows, imu_gap_rows=imu_gap_rows, peak_bias_step=peak_step) if details else {}
@@ -171,7 +198,8 @@ def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False):
                 latency_max_ms=max(latencies), over_period=sum(v > 1000/30 for v in latencies),
                 queue_p95_ms=percentile(queues, .95), interval_p95_ms=percentile(intervals, .95),
                 imu_max_gap_ms=max(gaps, default=None), window_without_gyro=no_gyro,
-                window_missing=window_missing, window_longest=window_longest, **extra)
+                window_missing=window_missing, window_longest=window_longest, skipped_stamps_ns=skipped_stamps,
+                protection_recorded='pose_valid' in d, **protection, **extra)
 
 
 def main():
@@ -180,11 +208,12 @@ def main():
     parser.add_argument('--start', type=float, default=0, help='起点秒数，含，首对双目为零')
     parser.add_argument('--stop', type=float, default=math.inf, help='终点秒数，不含')
     parser.add_argument('--gyro', type=float, default=4., help='传播角速度下限，默认 4 rad/s，0 取消筛选')
+    parser.add_argument('--expected-skips', type=int, default=0, help='整次运行退出统计中跳过的过期实时帧数，默认 0')
     parser.add_argument('--json', action='store_true', help='输出可机器读取的结果')
     parser.add_argument('--details', action='store_true', help='列出缺少支持的帧、超过 3.75 ms 的传播间隔和加计零偏最大变化')
     args = parser.parse_args()
     try:
-        result = summarize(args.folder, args.start, args.stop, args.gyro, args.details)
+        result = summarize(args.folder, args.start, args.stop, args.gyro, args.details, args.expected_skips)
     except (OSError, ValueError, KeyError, csv.Error) as err:
         parser.error(str(err))
     if args.json:
@@ -193,6 +222,13 @@ def main():
     r = {k: ('无数据' if v is None else f'{v:.2f}' if isinstance(v,float) else v) for k,v in result.items()}
     print('选中 {n} 帧，日志帧号 {first} 至 {last}，峰值 {peak_rad_s} rad/s，峰值帧号 {peak_frame}'.format(**r))
     print('缺少跨帧视觉支持 {missing} 帧，最长连续 {longest} 帧，跨帧 MSCKF 内点 {temporal}'.format(**r))
+    if result['skipped_stamps_ns']:
+        print('整次运行跳过的位姿时间戳（ns）', *result['skipped_stamps_ns'])
+    if result['protection_recorded']:
+        print('全时间窗内 IMU 周期变化 {imu_timing_changes} 次，标定计数变化 {imu_calibration_changes} 次，'
+              '停发 {suspended_frames} 帧，静止恢复 {stationary_resets} 次'.format(**r))
+    else:
+        print('旧版日志缺少 IMU 变化和定位保护字段。')
     if result['window_longest']:
         print('同一时间窗内不限角速度，缺少跨帧支持共 {missing} 帧，最长连续 {frames} 帧，'
               '日志帧号 {first} 至 {last}，首尾图像相隔 {span_ms:.1f} ms'.format(

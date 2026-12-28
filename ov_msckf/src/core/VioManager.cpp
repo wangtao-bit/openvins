@@ -87,6 +87,18 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
   state->_calib_imu_ACCtoIMU->set_value(params.q_ACCtoIMU);
   state->_calib_imu_ACCtoIMU->set_fej(params.q_ACCtoIMU);
 
+  if (params.stationary_recovery) {
+    // Rest uses raw sensor axes and rebuilds the IMU-only state after
+    // removing clones and landmarks. Online calibration must stay disabled.
+    const auto &o = state->_options;
+    if (o.num_cameras != 2 || !params.use_klt || !params.use_stereo || !params.stereo_epipolar_filter || params.use_aruco ||
+        o.do_calib_camera_pose || o.do_calib_camera_intrinsics || o.do_calib_camera_timeoffset || o.do_calib_imu_intrinsics ||
+        o.do_calib_imu_g_sensitivity || !State::Dm(o.imu_model, params.vec_dw).isIdentity() ||
+        !State::Dm(o.imu_model, params.vec_da).isIdentity() || !State::Tg(params.vec_tg).isZero() ||
+        !state->_calib_imu_GYROtoIMU->Rot().isIdentity() || !state->_calib_imu_ACCtoIMU->Rot().isIdentity())
+      throw std::runtime_error("stationary_recovery requires fixed stereo KLT, no ArUco and identity IMU intrinsics");
+  }
+
   // Timeoffset from camera to IMU
   Eigen::VectorXd temp_camimu_dt;
   temp_camimu_dt.resize(1);
@@ -170,6 +182,8 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
 }
 
 void VioManager::feed_measurement_imu(const ov_core::ImuData &message) {
+
+  if (params.stationary_recovery && is_initialized_vio) stationary.feed(message);
 
   // The oldest time we need IMU with is the last clone
   // We shouldn't really need the whole window, but if we go backwards in time we will
@@ -264,6 +278,36 @@ void VioManager::prepare_ordered_camera(const ov_core::CameraData &message, Prep
   std::static_pointer_cast<TrackKLT>(trackFEATS)->prepare(message, out, true);
 }
 
+void VioManager::finish_stationary_check(const CameraData &message, bool zupt) {
+  const bool was_valid = stationary.valid();
+  if (stationary.update(state, *trackFEATS, message, zupt, params.gravity_mag)) {
+    trackFEATS->get_feature_database()->cleanup_measurements(message.timestamp);
+    good_features_MSCKF.clear();
+    active_tracks_posinG.clear();
+    active_tracks_uvd.clear();
+    active_feat_linsys_A.clear();
+    active_feat_linsys_b.clear();
+    active_feat_linsys_count.clear();
+    active_tracks_time = -1;
+    weak_vision_since = -1;
+    recovering_vision = need_stereo_support = false;
+    supported_frames = 0;
+    motion_recovery = {};
+    rotation_check = {};
+    propagator->set_rotation_disagreement(false);
+    propagator->invalidate_cache();
+    if (params.rotation_recovery_noise) propagator->set_rotation_support(0, 0);
+    if (updaterZUPT) updaterZUPT->reset_history();
+    PRINT_WARNING(OV_CONSOLE_TEXT("[VIO] Verified stereo/IMU rest at %.6f, restarted local estimation. Global drift remains unknown.\n",
+                  "【定位恢复】%.6f 秒双目和惯性数据持续静止，已恢复相对定位，无法校正此前的全局漂移。\n"), message.timestamp);
+  } else if (was_valid && !stationary.valid()) {
+    rotation_check = {};
+    propagator->set_rotation_disagreement(false);
+    PRINT_WARNING(OV_CONSOLE_TEXT("[VIO] Suspended pose at %.6f, waiting for verified stereo/IMU rest.\n",
+                  "【定位保护】%.6f 秒约束不足或速度与静止证据冲突，已停发位姿，等待双目及惯性数据共同确认静止。\n"), message.timestamp);
+  }
+}
+
 void VioManager::track_image_and_update(const ov_core::CameraData &message_const, PreparedKltFrame *prepared, size_t pending_pairs) {
   // Keep the complete initialization identical to the baseline. Check once,
   // before predicting tracks or propagating the next image.
@@ -336,11 +380,54 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
       throw std::runtime_error("stereo_epipolar_filter requires a fixed, nonzero stereo baseline and fixed intrinsics");
   }
   if (prepared) last_ordered_klt_stamp = message.timestamp;
+  const bool monitor = params.stationary_recovery && prepared && prepared->filter_stereo && message.sensor_ids.size() == 2;
+  if (monitor) {
+    const auto event = stationary.begin_frame(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0));
+    if (event != StationaryRecovery::None) {
+      StateHelper::add_bias_uncertainty(state, .01, .15);
+      propagator->invalidate_cache();
+      PRINT_WARNING(OV_CONSOLE_TEXT("[IMU] %.6f %s, increased bias uncertainty once.\n",
+                    "【惯性监测】%.6f 秒%s，已一次性增加零偏不确定度。\n"), message.timestamp,
+                    event == StationaryRecovery::Timing ? OV_CONSOLE_TEXT("timing change, possible source switch", "积分周期变化，疑似来源切换")
+                                                        : OV_CONSOLE_TEXT("calibration count changed", "标定计数变化"));
+    }
+  }
   // Perform our feature tracking!
   if (auto klt = std::dynamic_pointer_cast<TrackKLT>(trackFEATS))
     klt->feed_new_camera(message, is_initialized_vio, prepared);
   else
     trackFEATS->feed_new_camera(message);
+
+  // Test only an adjacent, gyro-seeded pair in the ordered stereo pipeline.
+  // Reading the existing normalized observations leaves the MSCKF tracks intact.
+  if (params.stereo_rotation_check && params.rapid_rotation_noise && is_initialized_vio) {
+    StereoRotationCheck::Observation obs;
+    bool active = false;
+    const double dt = message.timestamp - state->_timestamp;
+    if (stationary.valid() && prepared && prepared->recover_stereo && message.sensor_ids.size() == 2 &&
+        prepared->rotations.size() == 2 && dt >= .01 && dt <= rotation_seed_horizon_s) {
+      const auto &predicted = prepared->rotations.front();
+      if (predicted.trace() < 1. + 2. * std::cos(4. * dt)) {
+        const auto live = trackFEATS->get_feature_database()->features_containing(message.timestamp, false, true);
+        const auto &cam = state->_cam_intrinsics_cameras.at(message.sensor_ids[0]);
+        const auto K = cam->get_K();
+        obs = StereoRotationCheck::estimate(live, message.sensor_ids[0], message.sensor_ids[1], state->_timestamp, message.timestamp,
+                                            predicted, prepared->R_left_to_right, prepared->t_left_to_right,
+                                            Eigen::Vector2d(K(0, 0), K(1, 1)), cam->w(), cam->h());
+      }
+      active = rotation_check.observe(message.timestamp, obs);
+    } else {
+      rotation_check = {};
+    }
+    propagator->set_rotation_disagreement(active, message.timestamp + state->_calib_dt_CAMtoIMU->value()(0));
+    if (trace) {
+      trace->rotation_points = obs.points;
+      trace->rotation_inliers = obs.inliers;
+      trace->rotation_cells = obs.cells;
+      trace->rotation_residual_deg = obs.angle_deg;
+      trace->rotation_disagreement = active;
+    }
+  }
 
   // If the aruco tracker is available, the also pass to it
   // NOTE: binocular tracking for aruco doesn't make sense as we by default have the ids
@@ -361,6 +448,7 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
     }
     if (did_zupt_update) {
       assert(state->_timestamp == message.timestamp);
+      if (monitor) finish_stationary_check(message, true);
       if (trace) { trace->route = "零速分支"; trace->capture(DriftTrace::End, state); }
       weak_vision_since = -1;
       supported_frames = 0;
@@ -400,8 +488,10 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
 
   // Return if the camera measurement is out of order
   auto *trace = DriftTrace::current();
+  const bool monitor = filtered_stereo && params.stationary_recovery;
   if (state->_timestamp > message.timestamp) {
     if (trace) trace->route = "图像时间倒退";
+    if (monitor) finish_stationary_check(message, false);
     PRINT_WARNING(OV_CONSOLE_TEXT(YELLOW "image received out of order, unable to do anything (prop dt = %3f)\n" RESET,
             YELLOW "图像时间倒退，无法处理（传播时间差 %3f 秒）。\n" RESET),
                   (message.timestamp - state->_timestamp));
@@ -426,6 +516,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
   // We can start processing things when we have at least 5 clones since we can start triangulating things...
   if ((int)state->_clones_IMU.size() < std::min(state->_options.max_clone_size, 5)) {
     if (trace) trace->route = "等待历史位姿";
+    if (monitor) finish_stationary_check(message, false);
     PRINT_DEBUG("waiting for enough clone states (%d of %d)....\n", (int)state->_clones_IMU.size(),
                 std::min(state->_options.max_clone_size, 5));
     return;
@@ -434,6 +525,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
   // Return if we where unable to propagate
   if (state->_timestamp != message.timestamp) {
     if (trace) trace->route = "传播未到图像时刻";
+    if (monitor) finish_stationary_check(message, false);
     PRINT_WARNING(OV_CONSOLE_TEXT(RED "[PROP]: Propagator unable to propagate the state forward in time!\n" RESET,
             RED "【状态传播】无法将状态向前传播。\n" RESET));
     PRINT_WARNING(OV_CONSOLE_TEXT(RED "[PROP]: It has been %.3f since last time we propagated\n" RESET,
@@ -688,9 +780,10 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
   const bool trace_delay = trace && !feats_slam_DELAYED.empty();
   // Limit early consumption of live tracks. Count multi-clone inliers separately
   // for diagnosis: a same-clone stereo pair need not constrain motion.
-  if (trace || params.rotation_recovery_noise) {
+  if (trace || params.rotation_recovery_noise || (filtered_stereo && params.stationary_recovery)) {
     const auto temporal = std::count_if(featsup_MSCKF.begin(), featsup_MSCKF.end(), StereoEarlyUpdate::spans_clones);
     if (trace) trace->temporal_msckf = temporal;
+    if (filtered_stereo && params.stationary_recovery) stationary.support = temporal + feats_slam_UPDATE.size();
     if (params.rotation_recovery_noise) {
       const double imu_time = state->_timestamp + state->_calib_dt_CAMtoIMU->value()(0);
       propagator->set_rotation_support(imu_time, filtered_stereo ? temporal + feats_slam_UPDATE.size() : 0);
@@ -828,6 +921,9 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
     of_statistics << time_marg << "," << time_total << std::endl;
     of_statistics.flush();
   }
+
+  if (monitor) finish_stationary_check(message, false);
+  if (!pose_valid()) return;
 
   // Update our distance traveled
   if (timelastupdate != -1 && state->_clones_IMU.find(timelastupdate) != state->_clones_IMU.end()) {

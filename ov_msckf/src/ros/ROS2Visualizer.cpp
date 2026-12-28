@@ -210,6 +210,10 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
           sample.timestamp = static_cast<double>(msg->timestamp) * 1e-6;
           sample.wm = Eigen::Map<const Eigen::Vector3f>(msg->gyro_rad.data()).cast<double>();
           sample.am = Eigen::Map<const Eigen::Vector3f>(msg->accelerometer_m_s2.data()).cast<double>();
+          sample.gyro_dt_us = msg->gyro_integral_dt;
+          sample.accel_dt_us = msg->accelerometer_integral_dt;
+          sample.gyro_cal = msg->gyro_calibration_count;
+          sample.accel_cal = msg->accel_calibration_count;
           process_inertial(sample);
           RCLCPP_INFO_ONCE(_node->get_logger(), OV_CONSOLE_TEXT("Received first PX4 IMU sample at %.6f s (FRD)",
             "已收到首条 PX4 惯性数据，时间 %.6f 秒（前、右、下坐标系）。"), sample.timestamp);
@@ -998,11 +1002,11 @@ void ROS2Visualizer::write_incident() {
     }
     pairs.close();
     auto imu = output("imu0.csv");
-    imu << "stamp_ns,wx,wy,wz,ax,ay,az\n" << std::setprecision(17);
+    imu << "stamp_ns,wx,wy,wz,ax,ay,az,gyro_dt_us,accel_dt_us,gyro_cal,accel_cal\n" << std::setprecision(17);
     for (const auto &m : incident_imu) {
       imu << std::llround(m.timestamp * 1e9);
       for (const auto &v : {m.wm, m.am}) imu << ',' << v.x() << ',' << v.y() << ',' << v.z();
-      imu << '\n';
+      imu << ',' << m.gyro_dt_us << ',' << m.accel_dt_us << ',' << m.gyro_cal << ',' << m.accel_cal << '\n';
     }
     imu.close();
     auto done = output("complete.txt");
@@ -1239,7 +1243,12 @@ void ROS2Visualizer::ordered_loop() {
     // A successful ZUPT also advances the real state and its covariance. Once
     // ready, publish only states actually propagated to this camera stamp.
     ordered_pose_started = ordered_pose_started || _app->initialized() || _app->stationary_update_accepted();
-    ordered_pose_current = ordered_pose_started && _app->get_state()->_timestamp == cam.timestamp;
+    ordered_pose_current = ordered_pose_started && _app->pose_valid() && _app->get_state()->_timestamp == cam.timestamp;
+    if (!_app->pose_valid()) {
+      std::lock_guard<std::mutex> lock(pose_mutex);
+      if (pending_pose) ++pose_replaced;
+      pending_pose.reset();
+    }
     ordered_state_imu_time = previous_end;
     visualize();
     if (preview_requested.load(std::memory_order_relaxed)) {

@@ -33,6 +33,8 @@
 
 #include "VioManagerOptions.h"
 #include "StereoMotion.h"
+#include "StereoRotationCheck.h"
+#include "StationaryRecovery.h"
 #include "StartupBiasGuard.h"
 
 namespace ov_core {
@@ -119,6 +121,9 @@ public:
 
   /// A stationary update can precede the first multi-clone visual update.
   bool stationary_update_accepted() const { return is_initialized_vio && did_zupt_update; }
+
+  /// The ordered publisher must not expose a suspended state, even after propagation succeeds.
+  bool pose_valid() const { return stationary.valid(); }
 
   /// Timestamp that the system was initialized at
   double initialized_time() { return startup_time; }
@@ -268,6 +273,9 @@ protected:
   bool recovering_vision = false;
   bool need_stereo_support = false;
   StereoMotionRecovery motion_recovery;
+  StereoRotationCheck rotation_check;
+  StationaryRecovery stationary;
+  void finish_stationary_check(const ov_core::CameraData &message, bool zupt);
 
   // Good features that where used in the last update (used in visualization)
   std::vector<Eigen::Vector3d> good_features_MSCKF;

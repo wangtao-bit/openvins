@@ -128,7 +128,7 @@ static void test_uncertainty() {
         clone->value() == old && clone->fej() == old_fej, "expected a rank-one velocity covariance increment only");
 }
 
-static void test_rotation_noise(double rate, double force, double gyro_sigma, double accel_sigma) {
+static void test_rotation_noise(double rate, double force, double gyro_sigma, double accel_sigma, double disagreement_until = 0) {
   // One interval, with rotation and specific force along z. On this axis the
   // gyro and accelerometer variance increments are exactly sigma^2 * dt.
   constexpr double dt = 1.0 / 400;
@@ -150,6 +150,7 @@ static void test_rotation_noise(double rate, double force, double gyro_sigma, do
     if (enabled) {
       check(prop.fast_state_propagate(s, 1 + dt, x, p), "priming prediction cache");
       prop.enable_rapid_rotation_noise();
+      if (disagreement_until > 0) prop.set_rotation_disagreement(true, disagreement_until);
     }
     check(prop.fast_state_propagate(s, 1 + dt, x, p), "fast propagation");
     fast_mean[enabled] = x;
@@ -221,6 +222,10 @@ int main() {
   test_rotation_noise(4, 40, 0, 0);
   test_rotation_noise(-10, 12, 0.006, 0.036);
   test_rotation_noise(30, 80, 0.016, 0.32);
+  test_rotation_noise(-10, 12, 0.021, 0.036, 1.0);
+  test_rotation_noise(4, 40, 0, 0, 1.0);
+  test_rotation_noise(30, 80, 0.056, 0.32, 1.0);
+  test_rotation_noise(-10, 12, 0.006, 0.036, 0.9); // No camera refresh for 100 ms.
   test_rotation_recovery(16, 3, 0, false, false);
   test_rotation_recovery(15, 3, 0, true, false);
   test_rotation_recovery(16, 3, 0, true, true);

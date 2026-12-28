@@ -121,6 +121,7 @@ std::vector<ov_core::ImuData> read_imu(const fs::path &path) {
   std::ifstream in(path);
   std::string line;
   std::getline(in, line);
+  const bool metadata = line.find(",gyro_dt_us,accel_dt_us,gyro_cal,accel_cal") != std::string::npos;
   std::vector<ov_core::ImuData> data;
   while (std::getline(in, line)) {
     std::replace(line.begin(), line.end(), ',', ' ');
@@ -129,6 +130,8 @@ std::vector<ov_core::ImuData> read_imu(const fs::path &path) {
     ov_core::ImuData d;
     if (!(row >> ns >> d.wm.x() >> d.wm.y() >> d.wm.z() >> d.am.x() >> d.am.y() >> d.am.z()))
       throw std::runtime_error("Invalid IMU sample");
+    if (metadata && !(row >> d.gyro_dt_us >> d.accel_dt_us >> d.gyro_cal >> d.accel_cal))
+      throw std::runtime_error("Invalid PX4 IMU metadata");
     d.timestamp = ns * 1e-9;
     if (!data.empty() && d.timestamp <= data.back().timestamp) throw std::runtime_error("Unordered IMU");
     data.push_back(d);
@@ -163,7 +166,9 @@ int main(int argc, char **argv) try {
     else if (option == "--initial-state" && i + 1 < argc) initial_state = argv[++i];
     else throw std::runtime_error("Unknown option: " + option);
   }
-  const std::string group = argc >= 4 ? argv[3] : "";
+  const bool e19 = argc >= 4 && std::string(argv[3]) == "E19";
+  const bool stationary = e19 || (argc >= 4 && std::string(argv[3]) == "E18");
+  const std::string group = stationary ? "E15" : (argc >= 4 ? argv[3] : "");
   const bool regularized = group == "E10" || group == "E11" || group == "E12" || group == "E13" || group == "E14" || group == "E15";
   const bool rapid = group == "E8" || group == "E9" || regularized;
   const bool motion = group == "E7" || rapid;
@@ -171,7 +176,7 @@ int main(int argc, char **argv) try {
   const bool basic = group == "E1" || group == "E1G";
   const bool recovery = basic || group == "E2" || group == "E3" || group == "E4" || early;
   if (argc < 5 || (!recovery && (group.size() != 1 || std::string("ABCD").find(group[0]) == std::string::npos)))
-    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
+    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15|E18|E19 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
   const fs::path root(argv[2]), out(argv[4]);
   auto yaml = std::make_shared<ov_core::YamlParser>(argv[1]);
   ov_core::Printer::setPrintLevel("WARNING");
@@ -182,6 +187,8 @@ int main(int argc, char **argv) try {
       s.do_calib_camera_pose || s.do_calib_camera_intrinsics || s.do_calib_camera_timeoffset)
     throw std::runtime_error("Expected fixed-calibration, full-size unmasked stereo KLT");
   op.use_multi_threading_pubs = op.use_multi_threading_subs = false;
+  op.stationary_recovery = stationary && op.stationary_recovery;
+  op.stereo_rotation_check = e19 && op.stereo_rotation_check;
   op.stereo_epipolar_filter = group == "D" || recovery;
   op.stereo_recovery = recovery;
   op.stereo_early_update = early;
@@ -324,7 +331,7 @@ int main(int argc, char **argv) try {
       throw std::runtime_error("Stereo gate disagrees with reference");
     const auto p = st->_imu->pos();
     trace.capture(ov_msckf::DriftTrace::End, st);
-    const auto pose_ns = std::llround(end * 1e9);
+    const auto pose_ns = sys.pose_valid() && st->_timestamp == d.timestamp ? std::llround(end * 1e9) : -1;
     trace.write(drift, k, d.timestamp, pose_ns);
     frames << l[k] << ',' << r[k] << ',' << j << ',' << perf.stereo_observed_pairs << ',' << perf.stereo_epipolar_over2px
            << ',' << perf.stereo_epipolar_undefined << ',' << trace.triangulated << ',' << perf.msckf_triangulation_reject
@@ -334,7 +341,7 @@ int main(int argc, char **argv) try {
            << ',' << trace.slam_used << ',' << trace.new_used << ',' << trace.route << ',' << drop_right
            << ',' << perf.msckf_candidates << ',' << s.max_msckf_in_update << ',' << perf.feature_select_ms << ',' << perf.msckf_total_ms
            << ',' << camera_ms << ',' << perf.klt_wall_ms << '\n';
-    if (map) {
+    if (map && pose_ns >= 0) {
       const auto start = cv::getTickCount();
       stereo_ab::MapPose pose{d.timestamp};
       cv::eigen2cv(Eigen::Matrix3d(st->_imu->Rot().transpose()), pose.R_wi);

@@ -46,6 +46,9 @@ struct StartupBiasRegularization;
 class StateHelper {
 
 public:
+  /// One-time independent process noise when PX4 changes its IMU calibration or timing regime.
+  static void add_bias_uncertainty(const std::shared_ptr<State> &state, double gyro_sigma, double accel_sigma);
+
   /// Add a rank-one velocity process uncertainty after the current frame's updates.
   static void add_velocity_uncertainty(const std::shared_ptr<State> &state, const Eigen::Vector3d &sigma);
 

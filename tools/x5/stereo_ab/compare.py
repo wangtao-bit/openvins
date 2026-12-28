@@ -6,8 +6,8 @@ from collections import deque
 from pathlib import Path
 from statistics import median
 
-REGULARIZED = ('E1G', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15')
-MOTION = ('E7', 'E8', 'E9', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15')
+REGULARIZED = ('E1G', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19')
+MOTION = ('E7', 'E8', 'E9', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19')
 EARLY = ('E5', 'E6', *MOTION)
 
 
@@ -61,7 +61,7 @@ def check_regularization(run, group, frames, first_stamp):
             not all(math.isfinite(x) and x >= 0 for x in (sigma, proposed, used))):
         raise ValueError(f'{run}: invalid bias diagnostic')
     applied = int(r['applied'])
-    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group == "E15" else 0.6) and used < proposed):
+    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group in ("E15", "E18", "E19") else 0.6) and used < proposed):
         raise ValueError(f'{run}: unsupported bias regularization')
     if not applied and used != proposed:
         raise ValueError(f'{run}: changed bias step without regularization')
@@ -79,6 +79,11 @@ def check_backend(run, group, frames):
         at = f'{run}: {f["update_ns"]}'
         if abs(float(d['cam_s']) - int(f['update_ns']) * 1e-9) > 1e-6:
             raise ValueError(f'{at}: backend timestamp mismatch')
+        if group in ('E18', 'E19'):
+            if (int(d['pose_valid']) == 0) != (int(d['pose_stamp_ns']) < 0):
+                raise ValueError(f'{at}: suspended pose and output stamp disagree')
+            if int(d['stationary_reset']) and (not int(d['pose_valid']) or float(d['still_s']) < .8):
+                raise ValueError(f'{at}: unverified stationary restart')
         failed = int(d['triangulation_bad_condition']) + int(d['tri_bad_depth'])
         tested = int(d['reprojection_tested'])
         if (failed != int(f['tri_fail']) or not 0 <= int(d['tri_low_angle_mono']) <= int(d['tri_low_angle']) <= int(d['triangulation_bad_condition'])
@@ -167,7 +172,7 @@ def checked_runs(root, groups):
         prior = (run / 'pre_update.txt').read_bytes() if need_prior else init
         if not prior or prior.splitlines()[0] != init.splitlines()[0]:
             raise ValueError(f'{run}: missing or misaligned pre-update snapshot')
-        treatment = (changed, bool(changed and group in ('E13', 'E14', 'E15')))
+        treatment = (changed, bool(changed and group in ('E13', 'E14', 'E15', 'E18', 'E19')))
         if post.setdefault(treatment, init) != init:
             raise ValueError(f'{run}: inconsistent state after identical first-update treatment')
         if reference is None:
