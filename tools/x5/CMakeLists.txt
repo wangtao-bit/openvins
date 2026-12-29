@@ -23,7 +23,7 @@ endforeach()
 target_link_directories(xingji_platform INTERFACE "${ros}/lib")
 target_link_libraries(xingji_platform INTERFACE ceres glog gflags boost_system boost_filesystem boost_thread boost_date_time
   opencv_aruco opencv_calib3d opencv_features2d opencv_video opencv_imgproc opencv_imgcodecs opencv_core
-  cv_bridge image_transport message_filters tf2_ros tf2 rclcpp rcl rcutils rmw rcpputils tracetools
+  cv_bridge message_filters tf2_ros tf2 rclcpp rcl rcutils rmw rcpputils tracetools
   rosidl_typesupport_cpp rosidl_runtime_c sensor_msgs__rosidl_typesupport_cpp geometry_msgs__rosidl_typesupport_cpp
   nav_msgs__rosidl_typesupport_cpp std_msgs__rosidl_typesupport_cpp tf2_msgs__rosidl_typesupport_cpp libstatistics_collector statistics_msgs__rosidl_typesupport_cpp pthread)
 
@@ -36,15 +36,24 @@ xingji_engine()
 add_executable(xingji_node
   "${repo}/apps/ros2/main.cpp"
   "${repo}/apps/ros2/ros_bridge.cpp"
-  "${repo}/apps/ros2/status_output.cpp"
   "${repo}/apps/ros2/sensor_callbacks.cpp"
   "${repo}/apps/ros2/worker_lifecycle.cpp"
   "${repo}/apps/ros2/frame_pipeline.cpp"
   "${repo}/apps/ros2/pose_output.cpp"
-  "${repo}/apps/ros2/scene_output.cpp"
-  "${repo}/apps/ros2/ros_conversions.cpp")
+  "${repo}/apps/ros2/scene_output.cpp")
 target_compile_definitions(xingji_node PRIVATE XINGJI_PX4)
 target_include_directories(xingji_node SYSTEM PRIVATE "${px4}/include")
 target_link_libraries(xingji_node PRIVATE Xingji::Engine "${px4}/lib/libpx4_msgs__rosidl_typesupport_cpp.so")
 set_target_properties(xingji_node PROPERTIES
   BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN/../lib")
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/realtime/record_long.cpp")
+  # Independent recorder, no changes to the estimator's dependencies or scheduling.
+  add_executable(record_long realtime/record_long.cpp)
+  target_compile_features(record_long PRIVATE cxx_std_17)
+  target_include_directories(record_long SYSTEM PRIVATE "${CMAKE_SYSROOT}/usr/include/opencv4" "${px4}/include" "${ros}/include" ${ros_pkgs})
+  target_link_directories(record_long PRIVATE "${ros}/lib" "${px4}/lib")
+  target_link_libraries(record_long PRIVATE opencv_core opencv_imgcodecs rosbag2_cpp rosbag2_storage rclcpp rcl rcutils rmw
+    rcpputils tracetools rosidl_typesupport_cpp rosidl_runtime_c sensor_msgs__rosidl_typesupport_cpp
+    px4_msgs__rosidl_typesupport_cpp libstatistics_collector statistics_msgs__rosidl_typesupport_cpp pthread)
+endif()

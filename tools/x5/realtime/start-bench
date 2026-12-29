@@ -6,8 +6,14 @@ camera=x5-stereo-camera.service
 runtime=${XDG_RUNTIME_DIR:-/tmp}
 exec 8>"$runtime/openvins-x5-bench-${UID}.lock"
 flock -n 8 || { echo '已有启动检查在进行。' >&2; exit 1; }
-if systemctl --user is-active --quiet x5-openvins.service; then echo '先停旧版：systemctl --user stop x5-openvins.service' >&2; exit 1; fi
-if systemctl --user is-active --quiet x5-openvins-rt.service; then echo '后台定位已在运行，未重启相机。'; exit 0; fi
+# Share the existing locks with older installations during migration.
+for previous in x5-openvins.service x5-openvins-rt.service; do
+  if systemctl --user is-active --quiet "$previous"; then
+    echo "请先停止旧版定位：systemctl --user stop $previous" >&2
+    exit 1
+  fi
+done
+if systemctl --user is-active --quiet x5-xingji-rt.service; then echo '后台定位已在运行，未重启相机。'; exit 0; fi
 exec 9>"$runtime/openvins-x5-rt-${UID}.lock"
 flock -n 9 || { echo '前台定位已在运行，未重启相机。' >&2; exit 1; }
 [[ -c /dev/serial/by-id/usb-3D_Robotics_PX4_FMU_v5.x_0-if00 ]] || { echo '未找到 PX4 USB 串口' >&2; exit 1; }
@@ -60,6 +66,6 @@ done
 systemctl --user is-active --quiet "$agent" || { echo 'IMU 代理已退出，未启动定位。' >&2; exit 1; }
 systemctl --user is-active --quiet "$camera" || { echo '相机已退出，未启动定位。' >&2; exit 1; }
 exec 9>&-
-systemd-run --user --unit=x5-openvins-rt --collect --property=KillSignal=SIGINT "$r/run-live"
+systemd-run --user --unit=x5-xingji-rt --collect --property=KillSignal=SIGINT "$r/run-live"
 trap - EXIT
-echo '查看本次节点日志：journalctl --user -b -u x5-openvins-rt -n 50 -f -o cat'
+echo '查看本次节点日志：journalctl --user -b -u x5-xingji-rt -n 50 -f -o cat'

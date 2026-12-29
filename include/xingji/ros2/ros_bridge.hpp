@@ -24,32 +24,23 @@
 #pragma once
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
-#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
-#include <image_transport/image_transport.h>
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/approximate_time.h>
 #include <message_filters/time_synchronizer.h>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/imu.hpp>
-#include <sensor_msgs/msg/nav_sat_fix.hpp>
-#include <sensor_msgs/msg/point_cloud.hpp>
-#include <sensor_msgs/msg/point_cloud2.hpp>
-#include <sensor_msgs/point_cloud2_iterator.hpp>
-#include <std_msgs/msg/float64.hpp>
-#include <tf2/LinearMath/Quaternion.h>
-#include <tf2/transform_datatypes.h>
-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 
 #include "xingji/model/samples.hpp"
 #include "xingji/diagnostics/frame_performance.hpp"
 #include "xingji/diagnostics/filter_trace.hpp"
+#include "xingji/motion/odometry.hpp"
+#include <deque>
 #include <array>
 #include <condition_variable>
 #include <thread>
@@ -60,7 +51,6 @@
 
 #include <Eigen/Eigen>
 #include <boost/date_time/posix_time/posix_time.hpp>
-#include <boost/filesystem.hpp>
 #include <cv_bridge/cv_bridge.h>
 
 namespace xingji::sensing {
@@ -74,29 +64,10 @@ namespace xingji::fusion {
 
 struct TrackPreview;
 class FusionEngine;
-class Simulator;
 
-/**
- * @brief Helper class that will publish results onto the ROS framework.
- *
- * Also save to file the current total state and covariance along with the groundtruth if we are simulating.
- * We visualize the following things:
- * - State of the system on TF, pose message, and path
- * - Image of our tracker
- * - Our different features (SLAM, MSCKF, ARUCO)
- * - Groundtruth trajectory if we have it
- */
 class RosBridge {
-
 public:
-    /**
-   * @brief Default constructor
-   * @param node ROS node pointer
-   * @param app Core estimator manager
-   * @param sim Simulator if we are simulating
-   */
-    RosBridge(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<FusionEngine> app,
-              std::shared_ptr<Simulator> sim = nullptr);
+    RosBridge(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<FusionEngine> app, bool ordered);
 
     /**
    * @brief Will setup ROS subscribers and callbacks
@@ -104,22 +75,6 @@ public:
    */
     void setup_subscribers(std::shared_ptr<xingji::sensing::ConfigReader> parser);
 
-    /**
-   * @brief Will visualize the system if we have new things
-   */
-    void visualize();
-
-    /**
-   * @brief Will publish our odometry message for the current timestep.
-   * This will take the current state estimate and get the propagated pose to the desired time.
-   * This can be used to get pose estimates on systems which require high frequency pose estimates.
-   */
-    void visualize_odometry(double timestamp);
-
-    /**
-   * @brief After the run has ended, print results
-   */
-    void visualize_final();
     ~RosBridge();
     void stop_ordered();
 
@@ -136,20 +91,7 @@ public:
 protected:
     void process_inertial(const xingji::sensing::InertialSample& message);
 
-    /// Publish the current state
-    void publish_state();
-
-    /// Publish the active tracking image
-    void publish_images();
-
-    /// Publish current features
-    void publish_features();
-
-    /// Publish groundtruth (if we have it)
-    void publish_groundtruth();
-
-    /// Publish loop-closure information of current pose and active track information
-    void publish_loopclosure_information();
+    void publish_state(double camera_time, double imu_time);
 
     /// Global node handler
     std::shared_ptr<rclcpp::Node> _node;
@@ -157,20 +99,11 @@ protected:
     /// Core application of the filter system
     std::shared_ptr<FusionEngine> _app;
 
-    /// Simulator (is nullptr if we are not sim'ing)
-    std::shared_ptr<Simulator> _sim;
-
-    // Our publishers
-    image_transport::Publisher it_pub_tracks, it_pub_loop_img_depth, it_pub_loop_img_depth_color;
-    rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pub_poseimu;
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_local_pose, pub_travel_pose;
+    enum class PoseSource { Filter, Local, Travel };
+    PoseSource source = PoseSource::Filter;
+    OdometryComposer composer;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_odomimu;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_pathimu;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_points_msckf, pub_points_slam,
-        pub_points_aruco, pub_points_sim;
-    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_loop_pose, pub_loop_extrinsic;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud>::SharedPtr pub_loop_point;
-    rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr pub_loop_intrinsics;
     std::shared_ptr<tf2_ros::TransformBroadcaster> mTfBr;
 
     // Our subscribers and camera synchronizers
@@ -181,25 +114,8 @@ protected:
     std::vector<std::shared_ptr<message_filters::Synchronizer<sync_pol>>> sync_cam;
     std::vector<std::shared_ptr<message_filters::Subscriber<sensor_msgs::msg::Image>>> sync_subs_cam;
 
-    // For path viz
-    std::vector<geometry_msgs::msg::PoseStamped> poses_imu;
-
-    // The ordered worker owns this bounded, sampled trail for real-time RViz.
     std::deque<geometry_msgs::msg::PoseStamped> live_path;
     double last_path_sample = -1;
-
-    // Groundtruth infomation
-    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_pathgt;
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_posegt;
-    double summed_mse_ori = 0.0;
-    double summed_mse_pos = 0.0;
-    double summed_nees_ori = 0.0;
-    double summed_nees_pos = 0.0;
-    size_t summed_number = 0;
-
-    // Start and end timestamps
-    bool start_time_set = false;
-    boost::posix_time::ptime rT1, rT2;
 
     // Thread atomics
     std::atomic<bool> thread_update_running;
@@ -223,7 +139,7 @@ protected:
     void write_incident();
     void ordered_loop();
     void ordered_fault(const char* reason); // caller holds camera_queue_mtx
-    bool ordered = false;
+    const bool ordered;
     std::atomic<bool> ordered_stop{false}; // also read before converting stereo images
     enum class WorkerPhase { Waiting, FeedingImu, Estimating, Publishing, Diagnostics };
     // Atomic pair (steady-clock microseconds, phase) sampled only on a fault.
@@ -237,21 +153,14 @@ protected:
     std::mutex preview_mutex;
     std::condition_variable preview_ready;
     std::unique_ptr<TrackPreview> preview_frame;
-    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr preview_raw;
     rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr preview_jpeg;
-    // Only the output worker queries DDS. The estimator snapshots requested data
-    // while it owns the state, never sharing mutable tracks with the publisher.
-    enum OutputInterest : unsigned { Odom = 1, Path = 2, Msckf = 4, Slam = 8, Aruco = 16, Sim = 32 };
-    std::atomic<unsigned> output_interest{0};
     struct PoseOutput {
-        geometry_msgs::msg::PoseWithCovarianceStamped pose;
-        std::unique_ptr<geometry_msgs::msg::PoseStamped> local_pose, travel_pose;
+        nav_msgs::msg::Odometry odom;
         nav_msgs::msg::Path path;
-        std::unique_ptr<nav_msgs::msg::Odometry> odom;
         std::vector<geometry_msgs::msg::TransformStamped> transforms;
-        unsigned interest = 0;
-        std::vector<Eigen::Vector3d> msckf, slam, aruco, sim;
     };
+    void send_output(const PoseOutput& output);
+    std::atomic<bool> path_requested{false};
     std::thread pose_worker;
     std::mutex pose_mutex;
     std::condition_variable pose_ready;
@@ -307,8 +216,6 @@ protected:
     void diagnostics_loop();
     std::deque<xingji::sensing::InertialSample> imu_queue;
     // Next exposure coverage, guarded by camera_queue_mtx after startup.
-    double ordered_state_imu_time =
-        -1; // Estimator thread only: propagation endpoint of the current exposure.
     double coverage_offset = 0, newest_imu = -1, newest_cam = -1;
     size_t imu_count = 0, cam_count = 0, frames_done = 0, imu_fed = 0, max_depth = 0, overload_skips = 0;
     double largest_imu_gap = 0, cam_tokens = 3, prev_pair_time = -1;
@@ -317,24 +224,9 @@ protected:
     // Last camera message timestamps we have received (mapped by cam id)
     std::map<int, double> camera_last_timestamp;
 
-    // Last timestamp we visualized at
-    // Only the ordered worker reads/writes these after a completed camera update.
     bool ordered_pose_started = false;
-    bool ordered_pose_current = false;
-    double last_visualization_timestamp = 0;
-    double last_visualization_timestamp_image = 0;
-
-    // Our groundtruth states
-    std::map<double, Eigen::Matrix<double, 17, 1>> gt_states;
-
-    // For path viz
-    std::vector<geometry_msgs::msg::PoseStamped> poses_gt;
     bool publish_global2imu_tf = true;
     bool publish_calibration_tf = true;
-
-    // Files and if we should save total state
-    bool save_total_state = false;
-    std::ofstream of_state_est, of_state_std, of_state_gt;
 };
 
 } // namespace xingji::fusion

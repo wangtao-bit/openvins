@@ -10,7 +10,7 @@ TOPICS = {
     '/image_left_raw': 'sensor_msgs/msg/Image',
     '/image_right_raw': 'sensor_msgs/msg/Image',
     '/fmu/out/sensor_combined': 'px4_msgs/msg/SensorCombined',
-    '/ov_msckf/poseimu': 'geometry_msgs/msg/PoseWithCovarianceStamped',
+    '/xingji/odomimu': 'nav_msgs/msg/Odometry',
 }
 LEFT, RIGHT, IMU, POSE = TOPICS
 

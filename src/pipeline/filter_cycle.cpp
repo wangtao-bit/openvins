@@ -476,26 +476,8 @@ void FusionEngine::correct_from_tracks(const xingji::sensing::ImageBatch& messag
                                      &xingji::sensing::FramePerformance::marginalization_ms,
                                      "marginalization");
     rT6 = boost::posix_time::microsec_clock::local_time();
-    // Update our visualization feature set, and clean up the old features
-
-    // Re-triangulate all current tracks in the current frame
-    if (message.sensor_ids.at(0) == 0) {
-
-        // Re-triangulate features
-        if (export_loop_tracks)
-            refresh_track_depths(message);
-
-        // Clear the MSCKF features only on the base camera
-        // Thus we should be able to visualize the other unique camera stream
-        // MSCKF features as they will also be appended to the vector
-        constraint_points.clear();
-    }
-
-    // Save all the MSCKF features used in the update
-    for (auto const& feat : constraint_tracks) {
-        constraint_points.push_back(feat->p_FinG);
+    for (const auto& feat : constraint_tracks)
         feat->to_delete = true;
-    }
     // Cleanup, marginalize out what we don't need any more...
 
     // Remove features that where used for the update from our extractors at the last timestep
@@ -575,95 +557,7 @@ void FusionEngine::correct_from_tracks(const xingji::sensing::ImageBatch& messag
     if (!pose_valid())
         return;
 
-    // Update our distance traveled
-    if (last_update_time != -1 && state->_clones_IMU.find(last_update_time) != state->_clones_IMU.end()) {
-        Eigen::Matrix<double, 3, 1> dx = state->_imu->pos() - state->_clones_IMU.at(last_update_time)->pos();
-        distance += dx.norm();
-    }
     if (last_update_time == -1 && params.rapid_rotation_noise)
         propagator->enable_rapid_rotation_noise(params.rotation_recovery_noise);
     last_update_time = message.timestamp;
-
-    // Debug, print our current state
-    PRINT_INFO(
-        XINGJI_TEXT(
-            "q_GtoI = %.3f,%.3f,%.3f,%.3f | p_IinG = %.3f,%.3f,%.3f | dist = %.2f (meters)\n",
-            "【位姿】姿态四元数（世界系到惯性系，x,y,z,w）= %.3f,%.3f,%.3f,%.3f | 位置（世界系，米）= %.3f,%.3f,%.3f | 累计估计路程=%.2f 米\n"),
-        state->_imu->quat()(0), state->_imu->quat()(1), state->_imu->quat()(2), state->_imu->quat()(3),
-        state->_imu->pos()(0), state->_imu->pos()(1), state->_imu->pos()(2), distance);
-    PRINT_INFO(
-        XINGJI_TEXT(
-            "bg = %.4f,%.4f,%.4f | ba = %.4f,%.4f,%.4f\n",
-            "【惯性传感器零偏】陀螺仪（弧度/秒）= %.4f,%.4f,%.4f | 加速度计（米/秒²）= %.4f,%.4f,%.4f\n"),
-        state->_imu->bias_g()(0), state->_imu->bias_g()(1), state->_imu->bias_g()(2),
-        state->_imu->bias_a()(0), state->_imu->bias_a()(1), state->_imu->bias_a()(2));
-
-    // Debug for camera imu offset
-    if (state->_options.do_calib_camera_timeoffset) {
-        PRINT_INFO("camera-imu timeoffset = %.5f\n", state->_calib_dt_CAMtoIMU->value()(0));
-    }
-
-    // Debug for camera intrinsics
-    if (state->_options.do_calib_camera_intrinsics) {
-        for (int i = 0; i < state->_options.num_cameras; i++) {
-            std::shared_ptr<VectorBlock> calib = state->_cam_intrinsics.at(i);
-            PRINT_INFO("cam%d intrinsics = %.3f,%.3f,%.3f,%.3f | %.3f,%.3f,%.3f,%.3f\n", (int)i,
-                       calib->value()(0), calib->value()(1), calib->value()(2), calib->value()(3),
-                       calib->value()(4), calib->value()(5), calib->value()(6), calib->value()(7));
-        }
-    }
-
-    // Debug for camera extrinsics
-    if (state->_options.do_calib_camera_pose) {
-        for (int i = 0; i < state->_options.num_cameras; i++) {
-            std::shared_ptr<RigidPose> calib = state->_calib_IMUtoCAM.at(i);
-            PRINT_INFO("cam%d extrinsics = %.3f,%.3f,%.3f,%.3f | %.3f,%.3f,%.3f\n", (int)i, calib->quat()(0),
-                       calib->quat()(1), calib->quat()(2), calib->quat()(3), calib->pos()(0), calib->pos()(1),
-                       calib->pos()(2));
-        }
-    }
-
-    // Debug for imu intrinsics
-    if (state->_options.do_calib_imu_intrinsics &&
-        state->_options.imu_model == FilterConfig::ImuModel::KALIBR) {
-        PRINT_INFO("q_GYROtoI = %.3f,%.3f,%.3f,%.3f\n", state->_calib_imu_GYROtoIMU->value()(0),
-                   state->_calib_imu_GYROtoIMU->value()(1), state->_calib_imu_GYROtoIMU->value()(2),
-                   state->_calib_imu_GYROtoIMU->value()(3));
-    }
-    if (state->_options.do_calib_imu_intrinsics &&
-        state->_options.imu_model == FilterConfig::ImuModel::RPNG) {
-        PRINT_INFO("q_ACCtoI = %.3f,%.3f,%.3f,%.3f\n", state->_calib_imu_ACCtoIMU->value()(0),
-                   state->_calib_imu_ACCtoIMU->value()(1), state->_calib_imu_ACCtoIMU->value()(2),
-                   state->_calib_imu_ACCtoIMU->value()(3));
-    }
-    if (state->_options.do_calib_imu_intrinsics &&
-        state->_options.imu_model == FilterConfig::ImuModel::KALIBR) {
-        PRINT_INFO("Dw = | %.4f,%.4f,%.4f | %.4f,%.4f | %.4f |\n", state->_calib_imu_dw->value()(0),
-                   state->_calib_imu_dw->value()(1), state->_calib_imu_dw->value()(2),
-                   state->_calib_imu_dw->value()(3), state->_calib_imu_dw->value()(4),
-                   state->_calib_imu_dw->value()(5));
-        PRINT_INFO("Da = | %.4f,%.4f,%.4f | %.4f,%.4f | %.4f |\n", state->_calib_imu_da->value()(0),
-                   state->_calib_imu_da->value()(1), state->_calib_imu_da->value()(2),
-                   state->_calib_imu_da->value()(3), state->_calib_imu_da->value()(4),
-                   state->_calib_imu_da->value()(5));
-    }
-    if (state->_options.do_calib_imu_intrinsics &&
-        state->_options.imu_model == FilterConfig::ImuModel::RPNG) {
-        PRINT_INFO("Dw = | %.4f | %.4f,%.4f | %.4f,%.4f,%.4f |\n", state->_calib_imu_dw->value()(0),
-                   state->_calib_imu_dw->value()(1), state->_calib_imu_dw->value()(2),
-                   state->_calib_imu_dw->value()(3), state->_calib_imu_dw->value()(4),
-                   state->_calib_imu_dw->value()(5));
-        PRINT_INFO("Da = | %.4f | %.4f,%.4f | %.4f,%.4f,%.4f |\n", state->_calib_imu_da->value()(0),
-                   state->_calib_imu_da->value()(1), state->_calib_imu_da->value()(2),
-                   state->_calib_imu_da->value()(3), state->_calib_imu_da->value()(4),
-                   state->_calib_imu_da->value()(5));
-    }
-    if (state->_options.do_calib_imu_intrinsics && state->_options.do_calib_imu_g_sensitivity) {
-        PRINT_INFO("Tg = | %.4f,%.4f,%.4f |  %.4f,%.4f,%.4f | %.4f,%.4f,%.4f |\n",
-                   state->_calib_imu_tg->value()(0), state->_calib_imu_tg->value()(1),
-                   state->_calib_imu_tg->value()(2), state->_calib_imu_tg->value()(3),
-                   state->_calib_imu_tg->value()(4), state->_calib_imu_tg->value()(5),
-                   state->_calib_imu_tg->value()(6), state->_calib_imu_tg->value()(7),
-                   state->_calib_imu_tg->value()(8));
-    }
 }

@@ -67,13 +67,6 @@ init_dyn_bias_a: [ 0.0, 0.0, 0.0 ] # initial accelerometer bias guess
 record_timing_information: false # if we want to record timing information of the method
 record_timing_filepath: "/tmp/traj_timing.txt" # https://docs.openvins.com/eval-timing.html#eval-ov-timing-flame
 
-# if we want to save the simulation state and its diagional covariance
-# use this with rosrun ov_eval error_simulation
-save_total_state: false
-filepath_est: "/tmp/ov_estimate.txt"
-filepath_std: "/tmp/ov_estimate_std.txt"
-filepath_gt: "/tmp/ov_groundtruth.txt"
-
 # ==================================================================
 # ==================================================================
 
@@ -119,6 +112,14 @@ num_opencv_threads: 4 # -1: auto, 0-1: serial, >1: number of threads
 histogram_method: "HISTOGRAM" # NONE, HISTOGRAM, CLAHE
 # E20 shares the raw-image weight between the two eyes.
 stereo_adaptive_equalization: true
+
+# E21-E26: ordered stereo on X5. Keep the fixed calibration and full image size.
+stereo_slow_recovery: true
+stereo_local_pose: true
+stereo_travel_pose: true
+stereo_travel_robust: true
+stereo_turn_recovery: true
+stereo_adaptive_motion: true
 
 # aruco tag tracker for the system
 # DICT_6X6_1000 from https://chev.me/arucogen/

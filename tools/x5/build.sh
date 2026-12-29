@@ -11,7 +11,10 @@ export X5_SYSROOT=$base/sysroot
 cmake -S "$dir" -B "$base/build" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$dir/toolchain.cmake" -DXINGJI_SYSROOT="$X5_SYSROOT" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$base/build" --parallel "${JOBS:-3}"
 
-out=$base/bundle-x5-live
+# Assemble from scratch so incremental builds cannot retain obsolete ROS packages.
+bundle=$base/bundle-x5-live
+out=$(mktemp -d "$base/.bundle-x5-live.XXXXXXXX")
+trap 'rm -rf -- "$out"' EXIT
 pkg=xingji_vio
 share=$out/share/$pkg
 index=$out/share/ament_index/resource_index/packages
@@ -25,24 +28,19 @@ rsync -rt --exclude __pycache__ "$repo/apps/ros2/launch/" "$share/launch/"
 ln -sfn ../../bin/xingji_node "$out/lib/$pkg/xingji_node"
 ln -sfn ../../config "$share/config"
 
-# Keep existing board launchers usable with the new binary. Preserve the
-# old namespace in the compatibility launch, including its rviz topics.
-legacy=ov_msckf
-mkdir -p "$out/share/$legacy/launch" "$out/lib/$legacy"
-: > "$index/$legacy"
-ln -sfn xingji_node "$out/bin/run_subscribe_msckf"
-ln -sfn ../../bin/xingji_node "$out/lib/$legacy/run_subscribe_msckf"
-ln -sfn ../../config "$out/share/$legacy/config"
-sed 's|<name>xingji_vio</name>|<name>ov_msckf</name>|' "$share/package.xml" > "$out/share/$legacy/package.xml"
-sed -e "s/'namespace': 'xingji'/'namespace': 'ov_msckf'/" -e "s/'enabled'/'ov_enable'/g" \
-    "$share/launch/stereo.launch.py" > "$out/share/$legacy/launch/subscribe.launch.py"
-sed 's|/xingji/|/ov_msckf/|g' "$share/launch/display_ros2.rviz" > "$out/share/$legacy/launch/display_ros2.rviz"
-
 install -m644 "$repo/LICENSE" "$repo/NOTICE.md" "$out/licenses/"
 cp "$X5_SYSROOT/usr/share/doc/libceres2/copyright" "$out/licenses/Ceres"
 install -m644 "$dir/env.bash" "$out/"
 install -m755 "$dir/realtime/"{run-live,start-bench,record-shake} "$out/"
 install -m644 "$dir/realtime/"{record_shake.py,check_stereo.py,x5-live-path.rviz,x5-dds.xml} "$out/"
 install -m644 "$dir/FOREGROUND.md" "$out/"
+if [[ -f "$dir/realtime/record_long.cpp" ]]; then
+    install -m755 "$base/build/record_long" "$out/bin/"
+    install -m755 "$dir/realtime/record-long" "$out/"
+    install -m644 "$dir/RECORD-LONG.md" "$out/"
+fi
 file "$out/bin/xingji_node"
-printf 'Deployable directory: %s\n' "$out"
+# Only the generated prefix is mirrored. Never follow a redirected destination.
+[[ ! -L $bundle ]] || { echo "Refusing to replace symlink: $bundle" >&2; exit 1; }
+rsync -a --delete "$out/" "$bundle/"
+printf 'Deployable directory: %s\n' "$bundle"

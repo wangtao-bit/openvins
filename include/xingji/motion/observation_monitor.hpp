@@ -25,6 +25,7 @@ public:
     void enable_adaptive(bool enabled) { adaptive = enabled; }
     double unsupported_time() const { return unsupported; }
     int recovery_kind() const { return evidence; }
+    bool reset_at(double stamp) const { return last_reset == stamp; }
     bool valid() const { return !suspended; }
     int support = 0;
 

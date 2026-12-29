@@ -6,7 +6,13 @@ case "$#:${1:-}" in
   0:|1:--diagnose|1:--diagnose-drift) ;;
   *) echo "用法: $0 [--diagnose | --diagnose-drift]" >&2; exit 2 ;;
 esac
-if systemctl --user is-active --quiet x5-openvins.service; then echo '正在运行旧版 x5-openvins.service；请先停旧版。' >&2; exit 1; fi
+# Share the existing locks with older installations during migration.
+for previous in x5-openvins.service x5-openvins-rt.service; do
+  if systemctl --user is-active --quiet "$previous"; then
+    echo "请先停止旧版定位：systemctl --user stop $previous" >&2
+    exit 1
+  fi
+done
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/openvins-x5-rt-${UID}.lock"
 flock -n 9 || { echo '实时节点已运行，请勿重复启动。' >&2; exit 1; }
 source "$r/env.bash"
@@ -16,12 +22,13 @@ config="$r/config/x5_fc_rt/estimator_config.yaml"
 # All live launches use the same production estimator and per-frame drift logs.
 # --diagnose additionally keeps a bounded raw queue-fault window; --diagnose-drift
 # remains an alias for old operator scripts. Neither selects a different executable.
-parent="$HOME/openvins-bags"
+parent="$HOME/xingji-bags"
 mkdir -p "$parent"
-out=$(mktemp -d "$parent/ov-shake-XXXXXX")
+out=$(mktemp -d "$parent/xingji-run-XXXXXX")
 export XINGJI_DRIFT_TRACE=1 XINGJI_CONSOLE_LANG=zh
 profile_args=(-p "frame_profile_path:=$out/frames.csv" -p "trajectory_path:=$out/trajectory.bin")
 if [[ ${1:-} == --diagnose ]]; then
+  profile_args+=(-p publish_track_preview:=true)
   # 96 stereo pairs of 1280x640 mono8 occupy 150 MiB.
   if (( $(df -Pk "$parent" | awk 'END {print $4}') < 200000 || $(awk '/MemAvailable:/ {print $2}' /proc/meminfo) < 400000 )); then
     echo '当前 RAM 或磁盘空间不足，不缓存原始图像；继续记录逐帧日志。' >&2
@@ -36,4 +43,4 @@ printf '二进制定位轨迹：%s\n' "$out/trajectory.bin"
 export RCUTILS_LOGGING_USE_STDOUT="${RCUTILS_LOGGING_USE_STDOUT:-1}"
 printf '行迹 Xingji VIO 程序指纹=%s  配置文件=%s\n' "$(sha256sum "$exe" | cut -c1-12)" "$config"
 # Keep the local recording/log writer independent of remote /rosout readers.
-exec "$exe" "$config" --ros-args --disable-rosout-logs -r __ns:=/ov_msckf -p use_px4_imu:=true -p ordered_stereo:=true "${profile_args[@]}"
+exec "$exe" "$config" --ros-args --disable-rosout-logs -r __ns:=/xingji -p use_px4_imu:=true -p ordered_stereo:=true "${profile_args[@]}"

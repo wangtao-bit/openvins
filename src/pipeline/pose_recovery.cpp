@@ -142,13 +142,6 @@ void FusionEngine::finish_stationary_check(const ImageBatch& message, bool zupt)
         recovery_tracker.reset();
         recovery_streak = 0;
         feature_tracker->track_store()->cleanup_measurements(message.timestamp);
-        constraint_points.clear();
-        active_tracks_posinG.clear();
-        active_tracks_uvd.clear();
-        active_feat_linsys_A.clear();
-        active_feat_linsys_b.clear();
-        active_feat_linsys_count.clear();
-        active_tracks_time = -1;
         weak_vision_since = -1;
         recovering_vision = need_stereo_support = false;
         supported_frames = 0;

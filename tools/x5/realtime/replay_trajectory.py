@@ -19,19 +19,25 @@ RECORD = struct.Struct('<q7d')
 
 def fetch_latest():
     board = os.getenv('X5_SSH', 'sunrise@192.168.0.102')
-    command = ('find "$HOME/openvins-bags" -mindepth 2 -maxdepth 2 -type f '
-               '-name trajectory.bin -size +71c -printf "%T@ %h\\n" | sort -nr | head -1')
+    # Read both generations without moving or modifying an existing recording.
+    command = (
+        'cd "$HOME" && for root in xingji-bags openvins-bags; do '
+        '[ -d "$root" ] || continue; '
+        'find "$root" -mindepth 2 -maxdepth 2 -type f -name trajectory.bin '
+        '-size +71c -printf "%T@ %h\\n"; done | sort -nr | head -1'
+    )
     latest = subprocess.check_output(['ssh', board, command], text=True).strip()
-    session = Path(latest).name
-    if not re.fullmatch(r'ov-shake-[a-zA-Z0-9]+', session):
-        raise ValueError('X5 上没有可回放的轨迹，请确认新版定位已初始化。')
-    folder = Path.home() / 'openvins-trajectories'
+    relative = latest.partition(' ')[2]
+    if not re.fullmatch(r'(?:xingji-bags/xingji-run-|openvins-bags/ov-shake-)[a-zA-Z0-9]+', relative):
+        raise ValueError('X5 上没有可回放的轨迹，请确认定位已初始化。')
+    session = Path(relative).name
+    folder = Path.home() / 'xingji-trajectories'
     folder.mkdir(exist_ok=True)
     target = folder / (session + '.bin')
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
         temp = Path(tmp.name)
     try:
-        subprocess.run(['scp', f'{board}:openvins-bags/{session}/trajectory.bin', str(temp)], check=True)
+        subprocess.run(['scp', f'{board}:{relative}/trajectory.bin', str(temp)], check=True)
         temp.replace(target)
     finally:
         temp.unlink(missing_ok=True)
@@ -66,8 +72,8 @@ def pose(record):
 
 
 def play(node, viewer, records, speed):
-    poses = node.create_publisher(PoseStamped, '/replay/pose', 1)
-    paths = node.create_publisher(RosPath, '/replay/path', 1)
+    poses = node.create_publisher(PoseStamped, 'replay/pose', 1)
+    paths = node.create_publisher(RosPath, 'replay/path', 1)
     while not (paths.get_subscription_count() and poses.get_subscription_count()):
         if viewer.poll() is not None or not rclpy.ok():
             return
@@ -110,7 +116,7 @@ def main():
     duration = (records[-1][0] - records[0][0]) / 1e9
     print(f'{path}：{len(records)} 条位姿，时长 {duration:.2f} 秒，{args.speed:g} 倍速。', flush=True)
     rclpy.init(args=[])
-    node = rclpy.create_node('x5_trajectory_replay')
+    node = rclpy.create_node('x5_trajectory_replay', namespace='/xingji')
     config = Path(__file__).with_name('x5-replay.rviz')
     viewer = subprocess.Popen(['rviz2', '-d', str(config)])
     try:

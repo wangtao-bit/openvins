@@ -33,7 +33,7 @@ function(xingji_engine)
     observation/constraint_update.cpp observation/landmark_update.cpp
     observation/observation_math.cpp observation/rest_update.cpp)
   xingji_module(motion
-    motion/local_pose_tracker.cpp motion/observation_monitor.cpp
+    motion/local_pose_tracker.cpp motion/odometry.cpp motion/observation_monitor.cpp
     motion/stereo_displacement.cpp motion/rotation_consistency.cpp)
   xingji_module(pipeline
     pipeline/fusion_engine.cpp pipeline/input_dispatch.cpp pipeline/bootstrap_and_tracks.cpp

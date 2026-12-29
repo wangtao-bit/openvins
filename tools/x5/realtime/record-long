@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Long captures use a separate user service so disconnecting SSH cannot interrupt a bag.
+set -eo pipefail
+umask 077
+r=$(cd -- "$(dirname -- "$0")" && pwd)
+unit=x5-record-long.service
+runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+marker=$runtime/openvins-x5-long.path
+usage() {
+  cat <<'HELP'
+record-long start  [--dir 外置盘目录] [--raw]   后台订阅左右目和 IMU，收到即写盘
+record-long check  [--dir 外置盘目录] [--raw]   检查磁盘，不启动服务
+record-long status                            查看录制位置、计数和最近日志
+record-long stop                              写完并关闭板端录包
+只录传感器数据，不启动或停止定位、相机和 IMU 数据源。可在数据发布前启动录制。
+默认保存 JPEG 90 到 ~/xingji-recordings。--raw 保留原图，建议用高速外置盘。
+HELP
+}
+fail() { echo "$*" >&2; exit 1; }
+show() { journalctl --user -b -u "$unit" -n 8 -o cat --no-pager; }
+active() { systemctl --user is-active --quiet "$unit"; }
+case ${1:-} in
+  --help|-h|'') usage; exit 0 ;;
+  _worker|_stream)
+    if [[ $1 == _stream ]]; then
+      [[ $# == 2 && ( $2 == jpeg || $2 == raw ) ]] || fail '电脑与板端录制脚本参数不一致，请更新后重试。'
+    else
+      [[ $# == 4 && ( $3 == jpeg || $3 == raw ) ]] || fail '板端录制参数错误。'
+    fi
+    exec 8>"$runtime/openvins-x5-record-${UID}.lock"
+    flock -n 8 || fail '已有晃动录制或保存任务。'
+    # shellcheck source=/dev/null
+    source "$r/env.bash"
+    export ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 OPENBLAS_NUM_THREADS=1 RCUTILS_LOGGING_USE_STDOUT=0
+    export FASTRTPS_DEFAULT_PROFILES_FILE="$r/x5-dds.xml"
+    if [[ $1 == _stream ]]; then
+      exec "$r/bin/record_long" - "$2" -
+    fi
+    [[ $(stat -Lc %d "$(dirname -- "$2")") == "$4" ]] || fail '录制盘已变化，未开始。'
+    exec "$r/bin/record_long" "$2" "$3" "$marker" ;;
+  status|stop)
+    [[ $# == 1 ]] || fail 'status 和 stop 不需要其他参数。'
+    if [[ $1 == stop ]] && active; then
+      echo '正在关闭录包，等待写盘结束，请勿断电。'
+      systemctl --user stop "$unit"
+    fi
+    if active; then
+      echo '板端录制服务正在运行，数据接收情况见下方计数。'
+    elif [[ -s $marker ]] && ! cmp -s "$marker" "$marker.closed"; then
+      echo "最近一次板端录包未正常完成，请检查日志和文件 $(cat "$marker")" >&2
+      show
+      exit 1
+    else
+      echo '当前没有板端写盘任务。电脑直录请查看电脑终端。'
+    fi
+    if [[ -s $marker ]]; then echo "最近板端录包 $(cat "$marker")"; fi
+    show
+    exit 0 ;;
+  check|start) action=$1; shift ;;
+  *) usage >&2; exit 2 ;;
+esac
+mode=jpeg
+parent=$HOME/xingji-recordings
+external=0
+while (($#)); do
+  case $1 in
+    --raw) mode=raw ;;
+    --dir) [[ -n ${2:-} && -d $2 ]] || fail '请先挂载外置盘，并指定已存在的目录。'
+           parent=$(realpath -e -- "$2"); external=1; shift ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+if (( external )); then
+  [[ $(stat -Lc %d "$parent") != "$(stat -Lc %d "$HOME")" ]] || fail '指定位置仍在系统盘上，请确认外置盘已挂载。'
+  case $(stat -f -c %T "$parent") in tmpfs|ramfs) fail '请使用持久存储，不能写内存盘。';; esac
+fi
+probe=$parent
+[[ -d $probe ]] || probe=$HOME
+[[ -w $probe && -x $probe ]] || fail "无权写入 $probe"
+free=$(df -Pm "$probe" | awk 'END {print $4}')
+echo "录制目录 $parent，模式 $mode，可用 $free MiB，预留约 3 GiB。"
+if [[ $mode == raw ]] && (( !external )); then
+  echo '原图约 49 MB/s，系统卡可能导致录包和定位卡顿，建议使用 --dir 指定高速外置盘。' >&2
+fi
+(( free > 3232 )) || fail '可用空间不足，未启动。'
+[[ $action != check ]] || exit 0
+exec 7>"$runtime/openvins-x5-long-start.lock"
+flock -n 7 || fail '长录正在启动。'
+if active; then fail '长录已在运行，请用 record-long status 查看。'; fi
+mkdir -p -- "$parent"
+folder="$parent/long-$(date +%Y%m%d-%H%M%S)-$mode"
+[[ ! -e $folder && ! -L $folder ]] || fail "目录已存在 $folder"
+systemd-run --user --collect --unit="$unit" --property=KillSignal=SIGINT --property=TimeoutStopSec=120 \
+  "$r/record-long" _worker "$folder" "$mode" "$(stat -Lc %d "$probe")"
+cleanup() { systemctl --user stop "$unit" 2>/dev/null || true; show; }
+trap cleanup EXIT
+for ((i=0; i<150; ++i)); do
+  [[ -s $marker && $(cat "$marker") == "$folder" ]] && break
+  active || fail '录制服务启动失败。'
+  sleep 0.1
+done
+if [[ ! -s $marker || $(cat "$marker") != "$folder" ]] || ! active; then fail '录制服务未就绪。'; fi
+trap - EXIT
+echo "订阅已就绪，只录左右目和 IMU，收到即写入 $folder"
+echo '不会启动定位或传感器。请自行启动所需数据源。'
+echo "录制在后台继续。结束请执行 $r/record-long stop"

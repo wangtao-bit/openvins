@@ -136,6 +136,7 @@ public:
     /// The ordered publisher must not expose a suspended state, even after propagation succeeds.
     int recovery_kind() const { return stationary.recovery_kind(); }
     double prior_speed() const { return propagated_speed; }
+    bool pose_reset_at(double stamp) const { return stationary.reset_at(stamp); }
     bool pose_valid() const { return stationary.valid(); }
 
     /// Timestamp that the system was initialized at
@@ -144,46 +145,16 @@ public:
     /// Accessor for current system parameters
     PipelineConfig get_params() { return params; }
 
-    /// Disable work used only to export loop-closure keyframes (not the MSCKF/SLAM update).
-    void disable_loop_export() { export_loop_tracks = false; }
-
     /// Accessor to get the current state
     std::shared_ptr<FilterState> get_state() { return state; }
 
     /// Accessor to get the current propagator
     std::shared_ptr<ImuIntegrator> get_propagator() { return propagator; }
 
-    /// Get a nice visualization image of what tracks we have
-    cv::Mat render_track_history();
-
     // Taken between updates by the ordered estimator. Pixels are immutable and shared.
     TrackPreview snapshot_track_preview(int64_t stamp_ns);
 
-    /// Returns 3d SLAM features in the global frame
-    std::vector<Eigen::Vector3d> active_landmarks();
-
-    /// Returns 3d ARUCO features in the global frame
-    std::vector<Eigen::Vector3d> active_fiducials();
-
-    /// Returns 3d features used in the last update in global frame
-    std::vector<Eigen::Vector3d> get_good_features_MSCKF() { return constraint_points; }
-
-    /// Return the image used when projecting the active tracks
-    void get_active_image(double& timestamp, cv::Mat& image) {
-        timestamp = active_tracks_time;
-        image = active_image;
-    }
-
-    /// Returns active tracked features in the current frame
-    void get_active_tracks(double& timestamp, std::unordered_map<size_t, Eigen::Vector3d>& feat_posinG,
-                           std::unordered_map<size_t, Eigen::Vector3d>& feat_tracks_uvd) {
-        timestamp = active_tracks_time;
-        feat_posinG = active_tracks_posinG;
-        feat_tracks_uvd = active_tracks_uvd;
-    }
-
 protected:
-    bool export_loop_tracks = true;
     /**
    * @brief Given a new set of camera images, this will track them.
    *
@@ -212,17 +183,6 @@ protected:
    * @return True if we have successfully initialized
    */
     bool attempt_start(const xingji::sensing::ImageBatch& message, size_t pending_pairs);
-
-    /**
-   * @brief This function will will re-triangulate all features in the current frame
-   *
-   * For all features that are currently being tracked by the system, this will re-triangulate them.
-   * This is useful for downstream applications which need the current pointcloud of points (e.g. loop closure).
-   * This will try to triangulate *all* points, not just ones that have been used in the update.
-   *
-   * @param message Contains our timestamp, images, and camera ids
-   */
-    void refresh_track_depths(const xingji::sensing::ImageBatch& message);
 
     /// Manager parameters
     PipelineConfig params;
@@ -268,9 +228,8 @@ protected:
     std::ofstream of_statistics;
     boost::posix_time::ptime rT1, rT2, rT3, rT4, rT5, rT6, rT7;
 
-    // Track how much distance we have traveled
+    // Time of the most recent accepted filter update
     double last_update_time = -1;
-    double distance = 0;
 
     // Startup time of the filter
     double startup_time = -1;
@@ -299,19 +258,6 @@ protected:
     double propagated_speed = -1;
     int recovery_streak = 0;
     void finish_stationary_check(const xingji::sensing::ImageBatch& message, bool zupt);
-
-    // Good features that where used in the last update (used in visualization)
-    std::vector<Eigen::Vector3d> constraint_points;
-
-    // Re-triangulated features 3d positions seen from the current frame (used in visualization)
-    // For each feature we have a linear system A * p_FinG = b we create and increment their costs
-    double active_tracks_time = -1;
-    std::unordered_map<size_t, Eigen::Vector3d> active_tracks_posinG;
-    std::unordered_map<size_t, Eigen::Vector3d> active_tracks_uvd;
-    cv::Mat active_image;
-    std::map<size_t, Eigen::Matrix3d> active_feat_linsys_A;
-    std::map<size_t, Eigen::Vector3d> active_feat_linsys_b;
-    std::map<size_t, int> active_feat_linsys_count;
 };
 
 } // namespace xingji::fusion

@@ -1,10 +1,10 @@
 # RDK X5 双目 SC132GS：固定 1 ms，自动调增益
 
-仅适用于本机两路 `sc132gs-1280p`、LINEAR、84 000 行/秒、LPWM 30 Hz 和 TROS Humble `mipi_cam` 2.5.2。插件只由[相机启动脚本](../realtime/run-camera)加载，不替换系统库或改动 OpenVINS。**本机已部署，不需要重装。**
+仅适用于本机两路 `sc132gs-1280p`、LINEAR、84 000 行/秒、LPWM 30 Hz 和 TROS Humble `mipi_cam` 2.5.2。插件只由[相机启动脚本](../realtime/run-camera)加载，不替换系统库或改动定位程序。**本机已部署，不需要重装。**
 
 ## 板端复查
 
-以 `sunrise` 登录 X5，飞控未解锁，保持相机和场景静止。已在定位时不必重启；如未启动，按[实机说明](../FOREGROUND.md)操作。板端当前版本说明位于 `/home/sunrise/openvins-releases/README.md`。不要和录包同时运行。执行：
+以 `sunrise` 登录 X5，飞控未解锁，保持相机和场景静止。已在定位时不必重启；如未启动，按[实机说明](../FOREGROUND.md)操作。不要和录包同时运行。执行：
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -42,21 +42,21 @@ journalctl --user _SYSTEMD_INVOCATION_ID="$(systemctl --user show x5-stereo-came
 )
 ```
 
-确认没有 `not found` 或 `undefined symbol`。如确需替换，确认飞控未解锁、设备静止、无前台定位或录制任务，按下节顺序停定位和相机。备份现用插件，再把构建目录下的 `install/lib/libmipi_cam_plugin.so` 放入 `/home/sunrise/x5-stereo-camera/sc132gs-1ms/`，**不要覆盖**相机原有的 `install/lib/`。确认相机目录下的 `run-camera` 使用本仓库的版本，再用原 `start-bench` 启动和复查。只重新启动 OpenVINS 不会让已在运行的相机重新加载插件。
+确认没有 `not found` 或 `undefined symbol`。如确需替换，确认飞控未解锁、设备静止、无前台定位或录制任务，按下节顺序停定位和相机。备份现用插件，再把构建目录下的 `install/lib/libmipi_cam_plugin.so` 放入 `/home/sunrise/x5-stereo-camera/sc132gs-1ms/`，**不要覆盖**相机原有的 `install/lib/`。确认相机目录下的 `run-camera` 使用本仓库的版本，再用原 `start-bench` 启动和复查。只重新启动定位节点 不会让已在运行的相机重新加载插件。
 
 ## 本机回退原厂曝光（会中断定位）
 
-确认飞控未解锁、设备静止、无前台定位或录制任务。**仅在要回退时**在 X5 执行以下命令，恢复已备份的启动脚本，保留 1 ms 插件但不再加载：
+确认飞控未解锁、设备静止、无前台定位或录制任务。将 `x5-XXXXXXXX` 换成已部署的新版目录名。**仅在要回退时**在 X5 执行以下命令，恢复已备份的启动脚本，保留 1 ms 插件但不再加载：
 
 ```bash
 (
   set -e
   cd /home/sunrise/x5-stereo-camera
   echo '617135053294c074da4fc090a5b6def89e0b1b200e6c0a02e1e65f10ded0f6a0  run-camera.before-1ms' | sha256sum -c -
-  systemctl --user stop x5-openvins-rt
+  systemctl --user stop x5-xingji-rt
   systemctl --user stop x5-stereo-camera
   install -m 755 run-camera.before-1ms run-camera
-  /home/sunrise/openvins-releases/x5-E16-JXDMBkW8/start-bench
+  "$HOME/xingji-releases/x5-XXXXXXXX/start-bench"
 )
 ```
 

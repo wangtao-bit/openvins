@@ -27,12 +27,9 @@
 #include "xingji/tracking/optical_flow_tracker.hpp"
 
 #include "xingji/pipeline/fusion_engine.hpp"
-#include "xingji/ros2/ros_conversions.hpp"
-#include "xingji/simulation/simulator.hpp"
 #include "xingji/filter/imu_integrator.hpp"
 #include "xingji/filter/filter_state.hpp"
 #include "xingji/filter/filter_math.hpp"
-#include "xingji/simulation/dataset_reader.hpp"
 #include "xingji/diagnostics/logger.hpp"
 #include "xingji/diagnostics/frame_console.hpp"
 #include "xingji/ros2/drift_console.hpp"
@@ -202,16 +199,8 @@ void RosBridge::ordered_loop() {
         // ready, publish only states actually propagated to this camera stamp.
         ordered_pose_started =
             ordered_pose_started || _app->initialized() || _app->stationary_update_accepted();
-        ordered_pose_current =
-            ordered_pose_started && _app->pose_valid() && _app->get_state()->_timestamp == cam.timestamp;
-        if (!_app->pose_valid()) {
-            std::lock_guard<std::mutex> lock(pose_mutex);
-            if (pending_pose)
-                ++pose_replaced;
-            pending_pose.reset();
-        }
-        ordered_state_imu_time = previous_end;
-        visualize();
+        if (ordered_pose_started)
+            publish_state(cam.timestamp, previous_end);
         if (preview_requested.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> lock(preview_mutex, std::try_to_lock);
             if (lock && preview_requested.exchange(false)) {

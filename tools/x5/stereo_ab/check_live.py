@@ -204,7 +204,7 @@ def summarize(folder, start=0.0, stop=math.inf, gyro=4.0, details=False, expecte
 
 def main():
     parser = argparse.ArgumentParser(description='离线检查 X5 定位日志，不启动节点，不读写飞控。')
-    parser.add_argument('folder', type=Path, help='同一轮定位的 ov-shake-* 文件夹')
+    parser.add_argument('folder', type=Path, help='同一轮定位的 xingji-run-* 文件夹')
     parser.add_argument('--start', type=float, default=0, help='起点秒数，含，首对双目为零')
     parser.add_argument('--stop', type=float, default=math.inf, help='终点秒数，不含')
     parser.add_argument('--gyro', type=float, default=4., help='传播角速度下限，默认 4 rad/s，0 取消筛选')

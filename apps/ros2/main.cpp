@@ -36,39 +36,41 @@ using xingji::fusion::PipelineConfig;
 using xingji::fusion::RosBridge;
 using xingji::sensing::ConfigReader;
 
-PipelineConfig load_pipeline(const std::shared_ptr<ConfigReader>& reader, bool ordered) {
+PipelineConfig load_pipeline(const std::shared_ptr<ConfigReader>& reader) {
     std::string level = "DEBUG";
     reader->parse_config("verbosity", level);
     xingji::sensing::Logger::set_level(level);
 
     PipelineConfig settings;
     settings.print_and_load(reader);
+    return settings;
+}
+
+void configure_processing(PipelineConfig& settings, bool ordered) {
     if (ordered && settings.state_options.num_cameras != 2)
         throw std::invalid_argument("ordered_stereo requires two cameras");
     settings.use_multi_threading_subs = !ordered;
-    if (ordered)
-        settings.use_multi_threading_pubs = false;
-    return settings;
+    if (!ordered && settings.stereo_local_pose)
+        throw std::invalid_argument("stereo_local_pose requires ordered_stereo for corrected odometry");
 }
 
 void run_node(std::string path) {
     rclcpp::NodeOptions options;
     options.allow_undeclared_parameters(true);
     options.automatically_declare_parameters_from_overrides(true);
-    auto node = std::make_shared<rclcpp::Node>("xingji_node", options);
+    auto node = std::make_shared<rclcpp::Node>("xingji_node", "/xingji", options);
     node->get_parameter("config_path", path);
+    auto reader = std::make_shared<ConfigReader>(path);
+    reader->set_node(node);
+    auto settings = load_pipeline(reader);
     bool ordered = false;
-    node->get_parameter_or("ordered_stereo", ordered, false);
+    node->get_parameter_or("ordered_stereo", ordered, settings.stereo_local_pose);
+    configure_processing(settings, ordered);
     if (ordered)
         xingji::fusion::configure_ordered_console();
 
-    auto reader = std::make_shared<ConfigReader>(path);
-    reader->set_node(node);
-    auto settings = load_pipeline(reader, ordered);
     auto engine = std::make_shared<FusionEngine>(settings);
-    if (ordered)
-        engine->disable_loop_export();
-    auto bridge = std::make_shared<RosBridge>(node, engine);
+    auto bridge = std::make_shared<RosBridge>(node, engine, ordered);
     bridge->setup_subscribers(reader);
     if (!reader->successful())
         throw std::runtime_error("Invalid Xingji VIO configuration: " + path);
@@ -81,7 +83,6 @@ void run_node(std::string path) {
         executor.spin();
     }
     bridge->stop_ordered();
-    bridge->visualize_final();
 }
 } // namespace
 

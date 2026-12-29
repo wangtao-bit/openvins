@@ -27,12 +27,9 @@
 #include "xingji/tracking/optical_flow_tracker.hpp"
 
 #include "xingji/pipeline/fusion_engine.hpp"
-#include "xingji/ros2/ros_conversions.hpp"
-#include "xingji/simulation/simulator.hpp"
 #include "xingji/filter/imu_integrator.hpp"
 #include "xingji/filter/filter_state.hpp"
 #include "xingji/filter/filter_math.hpp"
-#include "xingji/simulation/dataset_reader.hpp"
 #include "xingji/diagnostics/logger.hpp"
 #include "xingji/diagnostics/frame_console.hpp"
 #include "xingji/ros2/drift_console.hpp"
@@ -43,12 +40,20 @@ using namespace xingji::sensing;
 using namespace xingji::model;
 using namespace xingji::fusion;
 
+namespace {
+// Match the replay reader's single conversion from integer nanoseconds.
+// Adding fractional seconds to an epoch-sized double can change a frame boundary.
+double sensor_seconds(const std_msgs::msg::Header& header) {
+    return rclcpp::Time(header.stamp).nanoseconds() * 1e-9;
+}
+} // namespace
+
 void RosBridge::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr msg) {
 
     const auto start = profile_enabled ? Perf::Clock::now() : Perf::Time{};
     // convert into correct format
     xingji::sensing::InertialSample message;
-    message.timestamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
+    message.timestamp = sensor_seconds(msg->header);
     message.wm << msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z;
     message.am << msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z;
 
@@ -127,11 +132,9 @@ void RosBridge::process_inertial(const xingji::sensing::InertialSample& message)
     }
     // send it to our VIO system
     _app->ingest_imu(message);
-    visualize_odometry(message.timestamp);
 
     // If the processing queue is currently active / running just return so we can keep getting measurements
     // Otherwise create a second thread to do our update in an async manor
-    // The visualization of the state, images, and features will be synchronous with the update!
     if (thread_update_running)
         return;
     thread_update_running = true;
@@ -159,7 +162,10 @@ void RosBridge::process_inertial(const xingji::sensing::InertialSample& message)
                 auto rT0_1 = boost::posix_time::microsec_clock::local_time();
                 double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
                 _app->process_images(camera_queue.at(0));
-                visualize();
+                if (_app->initialized()) {
+                    const double stamp = camera_queue.front().timestamp;
+                    publish_state(stamp, stamp + _app->get_state()->_calib_dt_CAMtoIMU->value()(0));
+                }
                 camera_queue.pop_front();
                 auto rT0_2 = boost::posix_time::microsec_clock::local_time();
                 double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
@@ -182,7 +188,7 @@ void RosBridge::process_inertial(const xingji::sensing::InertialSample& message)
 void RosBridge::callback_monocular(const sensor_msgs::msg::Image::SharedPtr msg0, int cam_id0) {
 
     // Check if we should drop this image
-    double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
+    const double timestamp = sensor_seconds(msg0->header);
     double time_delta = 1.0 / _app->get_params().track_frequency;
     if (camera_last_timestamp.find(cam_id0) != camera_last_timestamp.end() &&
         timestamp < camera_last_timestamp.at(cam_id0) + time_delta) {
@@ -201,7 +207,7 @@ void RosBridge::callback_monocular(const sensor_msgs::msg::Image::SharedPtr msg0
 
     // Create the measurement
     xingji::sensing::ImageBatch message;
-    message.timestamp = cv_ptr->header.stamp.sec + cv_ptr->header.stamp.nanosec * 1e-9;
+    message.timestamp = timestamp;
     message.sensor_ids.push_back(cam_id0);
     message.images.push_back(cv_ptr->image.clone());
 
@@ -226,14 +232,14 @@ void RosBridge::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr ms
     const auto pair_callback = profile_enabled ? Perf::Clock::now() : Perf::Time{};
 
     // Check if we should drop this image
-    double timestamp = msg0->header.stamp.sec + msg0->header.stamp.nanosec * 1e-9;
+    const double timestamp = sensor_seconds(msg0->header);
     if (ordered) {
         if (ordered_stop.load(std::memory_order_relaxed))
             return;
         // Full-rate X5 mode: all valid pairs proceed to the bounded FIFO. Keep the
         // original token budget only for explicitly sub-30-Hz configurations.
         const double target = _app->get_params().track_frequency;
-        const double right = msg1->header.stamp.sec + msg1->header.stamp.nanosec * 1e-9;
+        const double right = sensor_seconds(msg1->header);
         if (std::abs(right - timestamp) > 0.001) {
             ++skew_skips;
             return;
@@ -309,7 +315,7 @@ void RosBridge::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr ms
     xingji::sensing::FrameTimer copy(profile, &Perf::copy_ms);
     // Create the measurement
     xingji::sensing::ImageBatch message;
-    message.timestamp = cv_ptr0->header.stamp.sec + cv_ptr0->header.stamp.nanosec * 1e-9;
+    message.timestamp = timestamp;
     message.sensor_ids.push_back(cam_id0);
     message.sensor_ids.push_back(cam_id1);
     // BGR8 -> MONO8 conversion allocated an OpenCV-owned output. Its Mat

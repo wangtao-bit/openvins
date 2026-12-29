@@ -27,12 +27,9 @@
 #include "xingji/tracking/optical_flow_tracker.hpp"
 
 #include "xingji/pipeline/fusion_engine.hpp"
-#include "xingji/ros2/ros_conversions.hpp"
-#include "xingji/simulation/simulator.hpp"
 #include "xingji/filter/imu_integrator.hpp"
 #include "xingji/filter/filter_state.hpp"
 #include "xingji/filter/filter_math.hpp"
-#include "xingji/simulation/dataset_reader.hpp"
 #include "xingji/diagnostics/logger.hpp"
 #include "xingji/diagnostics/frame_console.hpp"
 #include "xingji/ros2/drift_console.hpp"
@@ -285,7 +282,7 @@ void RosBridge::diagnostics_loop() {
                     drift_log << text << '\n';
                     drift_log.flush();
                     drift_file.flush();
-                    RCLCPP_INFO(_node->get_logger(), "%s", text.c_str());
+                    RCLCPP_DEBUG(_node->get_logger(), "%s", text.c_str());
                     last_zero = t.zero;
                     last_print = job.number;
                 }
@@ -296,7 +293,7 @@ void RosBridge::diagnostics_loop() {
                 }
             }
             if (profile_enabled && job.number % 30 == 0)
-                RCLCPP_INFO(
+                RCLCPP_DEBUG(
                     _node->get_logger(),
                     XINGJI_TEXT(
                         "profile stamp=%.6f %s compute=%.2f queue=%.2f imu_wait=%.2f klt_wall=%.2f "

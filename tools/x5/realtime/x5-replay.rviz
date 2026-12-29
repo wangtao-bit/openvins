@@ -24,7 +24,7 @@ Visualization Manager:
       Line Style: Billboards
       Line Width: 0.015
       Topic:
-        Value: /replay/path
+        Value: /xingji/replay/path
         Depth: 1
       Value: true
     - Class: rviz_default_plugins/Pose
@@ -34,7 +34,7 @@ Visualization Manager:
       Axes Length: 0.25
       Axes Radius: 0.015
       Topic:
-        Value: /replay/pose
+        Value: /xingji/replay/pose
         Depth: 1
       Value: true
   Tools:

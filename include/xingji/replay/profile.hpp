@@ -30,7 +30,6 @@ public:
     bool has(int stage) const { return revision_ >= stage; }
 
     template <class Config> void configure(Config& cfg) const {
-        cfg.use_multi_threading_pubs = false;
         cfg.use_multi_threading_subs = false;
         cfg.init_options.init_dyn_mle_max_threads = 1;
         cfg.num_opencv_threads = 1;

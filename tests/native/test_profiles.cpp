@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "xingji/config/config_reader.hpp"
 #include "xingji/pipeline/pipeline_config.hpp"
 #include "xingji/replay/profile.hpp"
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -12,7 +14,24 @@ static void require(bool value, const std::string& label) {
         throw std::logic_error(label);
 }
 
-int main() {
+// Load the shipped YAML directly. Profile::configure would hide missing switches.
+static void check_x5_defaults(const std::string& path) {
+    auto reader = std::make_shared<xingji::sensing::ConfigReader>(path);
+    PipelineConfig cfg;
+    cfg.print_and_load(reader);
+    require(reader->successful(), "invalid X5 configuration");
+    require(cfg.stereo_slow_recovery && cfg.stereo_local_pose && cfg.stereo_travel_pose &&
+                cfg.stereo_travel_robust && cfg.stereo_turn_recovery && cfg.stereo_adaptive_motion,
+            "X5 defaults must enable E21 through E26");
+    require(cfg.stationary_recovery && cfg.stereo_rotation_check && cfg.stereo_adaptive_equalization,
+            "X5 recovery and tracking prerequisites must remain enabled");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        check_x5_defaults(argv[1]);
+        return 0;
+    }
     for (const auto* label : {"", "E", "e26", "E01", "E+1", "E16", "E17", "E27", "E1G2", "D2", "E18 "}) {
         try {
             Profile::parse(label);

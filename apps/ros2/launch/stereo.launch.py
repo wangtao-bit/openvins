@@ -19,7 +19,7 @@ DEFAULTS = {
     'use_px4_imu': 'true',
     'use_stereo': 'true',
     'max_cameras': '2',
-    'save_total_state': 'false',
+    'publish_track_preview': 'false',
 }
 
 
@@ -35,15 +35,14 @@ def launch_nodes(context):
         return ParameterValue(LaunchConfiguration(key), value_type=kind)
 
     settings = {key: parameter(key, bool)
-                for key in ('use_px4_imu', 'use_stereo', 'save_total_state')}
+                for key in ('use_px4_imu', 'use_stereo', 'publish_track_preview')}
     settings.update(config_path=str(config), ordered_stereo=True,
                     max_cameras=parameter('max_cameras', int), verbosity=parameter('verbosity', str))
     namespace = LaunchConfiguration('namespace')
     tracking = Node(package='xingji_vio', executable='xingji_node', namespace=namespace,
                     parameters=[settings], output='screen',
                     condition=IfCondition(LaunchConfiguration('enabled')))
-    topics = ('trackhist', 'loop_depth_colored', 'pathimu', 'pathgt', 'points_msckf',
-              'points_slam', 'points_aruco', 'loop_feats', 'points_sim')
+    topics = ('pathimu', 'trackhist/compressed')
     prefix = namespace.perform(context).strip('/')
     remaps = [(f'/xingji/{topic}', '/' + '/'.join(filter(None, (prefix, topic)))) for topic in topics]
     display = Node(package='rviz2', executable='rviz2',

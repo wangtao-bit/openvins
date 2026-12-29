@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -eo pipefail
+r=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=/dev/null
+source /opt/ros/humble/setup.bash
+umask 077
+exec /usr/bin/python3 -u "$r/record_to_pc.py" "$@"

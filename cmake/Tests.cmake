@@ -15,8 +15,11 @@ foreach(suite grid_fast rotation_patch single_track_weight gravity_projection in
               startup_bias early_update stereo_local_pose stereo_motion stereo_rotation_check stationary_recovery)
   xingji_test(${suite} ${suite})
 endforeach()
+xingji_test(odometry odometry)
 xingji_test(probe_lifetime probe)
 xingji_test(replay_profiles profiles)
+add_test(NAME x5_default_profile COMMAND test_profiles
+  "${XINGJI_ROOT}/config/x5_fc_rt/estimator_config.yaml")
 xingji_test(static_start_and_zupt static_start)
 xingji_test(slam_init_budget init_budget)
 xingji_test(stereo_map_relocalization map_relocalizer)

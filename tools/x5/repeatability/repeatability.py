@@ -327,7 +327,7 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     subs = result.add_subparsers(dest='action', required=True)
     live = subs.add_parser('collect', help='subscribe to Odometry; live or bag playback')
-    live.add_argument('--topic', default='/ov_msckf/odomimu')
+    live.add_argument('--topic', default='/xingji/odomimu')
     live.add_argument('--output', default='repeatability-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'),
                       help='new output directory; existing paths are never overwritten')
     live.add_argument('--duration', type=float, default=3.0, help='window duration in message seconds (default 3)')
