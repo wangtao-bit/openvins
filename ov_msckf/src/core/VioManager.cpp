@@ -88,6 +88,7 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
   state->_calib_imu_ACCtoIMU->set_value(params.q_ACCtoIMU);
   state->_calib_imu_ACCtoIMU->set_fej(params.q_ACCtoIMU);
 
+  stationary.enable_adaptive(params.stereo_adaptive_motion);
   if (params.stationary_recovery) {
     // Rest uses raw sensor axes and rebuilds the IMU-only state after
     // removing clones and landmarks. Online calibration must stay disabled.
@@ -312,6 +313,8 @@ void VioManager::update_local_pose(const CameraData &message, const PreparedKltF
       !state->_imu->value().allFinite()) {
     local_tracker.reset();
     travel_tracker.reset();
+    recovery_tracker.reset();
+    recovery_streak=0;
     return;
   }
   cv::Matx33d R_wi;
@@ -323,6 +326,10 @@ void VioManager::update_local_pose(const CameraData &message, const PreparedKltF
     StereoTravelPose::Sample sample;
     sample.R_wi = R_wi;
     sample.robust = params.stereo_travel_robust;
+    sample.turn_recovery = params.stereo_turn_recovery;
+    sample.adaptive=params.stereo_adaptive_motion;
+    sample.propagated_speed=propagated_speed;
+    sample.support=stationary.support;
     cv::eigen2cv(state->_imu->vel(), sample.velocity);
     cv::eigen2cv(state->_imu->bias_g(), sample.bias);
     cv::Matx33d gyro;
@@ -338,9 +345,40 @@ void VioManager::update_local_pose(const CameraData &message, const PreparedKltF
 
 void VioManager::finish_stationary_check(const CameraData &message, bool zupt) {
   const bool was_valid = stationary.valid();
-  if (stationary.update(state, *trackFEATS, message, zupt, params.gravity_mag)) {
+  Eigen::Vector3d visual_velocity;
+  bool measured = false;
+  // Reacquire metric visual motion with fresh corners when normal
+  // temporal updates have failed, including after leaving a stop.
+  const bool small_turn =
+      params.stereo_adaptive_motion && state->_clones_IMU.size() >= 2 &&
+      (state->_imu->Rot() * std::next(state->_clones_IMU.rbegin())->second->Rot().transpose()).trace() > 1. + 2. * std::cos(.12);
+  if (params.stereo_adaptive_motion && was_valid && !zupt && stationary.support == 0 && small_turn && stationary.unsupported_time() > .25 &&
+      state->_timestamp == message.timestamp && state->_imu->vel().norm() < 3. && state->_imu->value().allFinite() &&
+      message.images.size() == 2) {
+    const auto old = recovery_tracker.output();
+    cv::Matx33d rotation;
+    cv::Vec3d xyz;
+    cv::eigen2cv(state->_imu->Rot().transpose().eval(), rotation);
+    cv::eigen2cv(state->_imu->pos(), xyz);
+    recovery_tracker.request_recovery(message.timestamp);
+    const auto &cur = recovery_tracker.update(local_rig, message.timestamp, rotation, xyz, state->_imu->vel().norm(), message.images[0],
+                                              message.images[1]);
+    const double dt = cur.stamp - old.stamp;
+    recovery_streak = cur.matched && cur.inliers >= 20 && dt > .01 && dt <= .05 ? std::min(recovery_streak + 1, 4) : 0;
+    if (recovery_streak >= 4) {
+      const cv::Vec3d vel = (cur.position - old.position) / dt;
+      cv::cv2eigen(vel, visual_velocity);
+      measured = true;
+    }
+  } else {
+    recovery_streak = 0;
+    recovery_tracker.reset();
+  }
+  if (stationary.update(state, *trackFEATS, message, zupt, params.gravity_mag, measured ? &visual_velocity : nullptr)) {
     local_tracker.reset();
     travel_tracker.reset();
+    recovery_tracker.reset();
+    recovery_streak = 0;
     trackFEATS->get_feature_database()->cleanup_measurements(message.timestamp);
     good_features_MSCKF.clear();
     active_tracks_posinG.clear();
@@ -356,10 +394,15 @@ void VioManager::finish_stationary_check(const CameraData &message, bool zupt) {
     rotation_check = {};
     propagator->set_rotation_disagreement(false);
     propagator->invalidate_cache();
-    if (params.rotation_recovery_noise) propagator->set_rotation_support(0, 0);
-    if (updaterZUPT) updaterZUPT->reset_history();
+    if (params.rotation_recovery_noise)
+      propagator->set_rotation_support(0, 0);
+    if (updaterZUPT)
+      updaterZUPT->reset_history();
     PRINT_WARNING(OV_CONSOLE_TEXT("[VIO] Verified stereo/IMU rest at %.6f, restarted local estimation. Global drift remains unknown.\n",
-                  "【定位恢复】%.6f 秒双目和惯性数据持续静止，已恢复相对定位，无法校正此前的全局漂移。\n"), message.timestamp);
+                                  "【定位恢复】%.6f 秒双目和惯性数据持续静止，已恢复相对定位，无法校正此前的全局漂移。\n"),
+                  message.timestamp);
+  } else if (stationary.recovery_kind()) {
+    propagator->invalidate_cache();
   } else if (was_valid && !stationary.valid()) {
     rotation_check = {};
     propagator->set_rotation_disagreement(false);
@@ -427,6 +470,7 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
     const Eigen::Vector3d baseline = right->pos() - R * left->pos();
     prepared->essential = skew_x(baseline) * R;
     prepared->rotation_patch = prepared->filter_stereo && params.stereo_rotation_patch;
+    prepared->turn_recovery = prepared->rotation_patch && params.stereo_turn_recovery;
     prepared->recover_stereo = prepared->filter_stereo && params.stereo_recovery;
     prepared->guided_recovery = prepared->recover_stereo && params.stereo_guided_recovery;
     prepared->bidirectional_recovery = prepared->guided_recovery && params.stereo_bidirectional_recovery;
@@ -452,6 +496,7 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
                                                         : OV_CONSOLE_TEXT("calibration count changed", "标定计数变化"));
     }
   }
+  propagated_speed=-1;
   // Perform our feature tracking!
   if (auto klt = std::dynamic_pointer_cast<TrackKLT>(trackFEATS))
     klt->feed_new_camera(message, is_initialized_vio, prepared);
@@ -565,6 +610,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
   if (state->_timestamp != message.timestamp) {
     ov_core::FrameTimer prop(ov_core::FramePerformance::current(), &ov_core::FramePerformance::imu_propagation_ms, "imu_propagation");
     propagator->propagate_and_clone(state, message.timestamp);
+    if(params.stereo_adaptive_motion)propagated_speed=state->_imu->vel().norm();
     if (trace) trace->capture(DriftTrace::Prop, state);
   }
   rT3 = boost::posix_time::microsec_clock::local_time();

@@ -365,7 +365,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id, bool fil
 }
 
 void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t msg_id_right, bool filter_failed_lk,
-                           const PreparedKltFrame &prepared, bool ordered_pipeline) {
+                           PreparedKltFrame &prepared, bool ordered_pipeline) {
   const auto &rotations = prepared.rotations;
   const auto *essential = prepared.have_stereo_geometry ? &prepared.essential : nullptr;
   const bool filter_stereo = prepared.filter_stereo;
@@ -406,10 +406,16 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   const double previous_time = last_ordered_stereo_time;
   if (ordered_pipeline) last_ordered_stereo_time = message.timestamp;
   const bool enable_recovery = ordered_pipeline && prepared.recover_stereo && filter_stereo && essential;
+  prepared.turn_quota = 0;
+  const bool monitor_turn = enable_recovery && prepared.turn_recovery && prepared.rotation_patch;
+  const bool turning = monitor_turn && rotations.size() == 2 && detail::rapid_patch_rotation(rotations[0]);
+  if (!monitor_turn || rotations.size() != 2 || !(message.timestamp > previous_time && message.timestamp - previous_time <= .05))
+    sparse_turns = turn_hold = 0;
   auto reset_recovery = [&] {
     recovery_tracks.clear();
     recovery_frame = 0;
     previous_pairs = 0;
+    sparse_turns = turn_hold = 0;
     recovering = false;
   };
   if (ordered_pipeline && !enable_recovery && recovery_frame) reset_recovery();
@@ -492,6 +498,12 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   auto ids_left_old = ids_last[cam_id_left];
   auto ids_right_old = ids_last[cam_id_right];
   const size_t before_topoff = currid.load();
+  // Reserve extra corners only after several consecutive sparse, rapid
+  // turns. A background result made with another quota cannot be reused.
+  if (turning && turn_hold > 0) {
+    detector.base_features = num_features + std::min(30, num_features);
+    prepared.turn_quota = detector.base_features;
+  }
   // Replenishment uses only the *previous* exposure and the tracks that survived
   // it. Its result is consumed in exactly the same place as the synchronous call.
   bool reused = false;
@@ -505,7 +517,7 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     window.max_ms = std::max(window.max_ms, join_ms);
     auto expected = work->first_id;
     if (ahead && work->stamp == previous_time && work->left == cam_id_left && work->right == cam_id_right &&
-        work->quota == num_features && work->profiled == (profile != nullptr) && work->filtered == filter_stereo &&
+        work->quota == detector.base_features && work->profiled == (profile != nullptr) && work->filtered == filter_stereo &&
         work->guided == detector.guided &&
         work->source_left == ids_left_old && work->source_right == ids_right_old &&
         currid.compare_exchange_strong(expected, work->last_id)) {
@@ -734,6 +746,11 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
   if (enable_recovery)
     recover_stereo(message, prepared, good_left, good_ids_left, good_right, good_ids_right);
 
+  if (monitor_turn) {
+    sparse_turns = turning && previous_pairs < 4 ? std::min(sparse_turns + 1, 3) : 0;
+    turn_hold = sparse_turns >= 3 ? 12 : std::max(0, turn_hold - 1);
+  }
+
   // Move forward in time
   {
     std::lock_guard<std::mutex> lckv(mtx_last_vars);
@@ -761,7 +778,10 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
     if (!replenish_lane) replenish_lane = std::make_shared<ReplenishLane>();
     auto w = std::make_shared<ReplenishResult>();
     w->stamp = message.timestamp; w->left = cam_id_left; w->right = cam_id_right;
-    w->quota = num_features; w->first_id = currid.load(); w->profiled = profile != nullptr;
+    // Predict the next quota with the latest gyro. The serial consumer
+    // checks it again against the next measurement before accepting IDs.
+    detector.base_features = num_features + (turning && turn_hold > 0 ? std::min(30, num_features) : 0);
+    w->quota = detector.base_features; w->first_id = currid.load(); w->profiled = profile != nullptr;
     w->source_left = good_ids_left; w->source_right = good_ids_right;
     w->left_pts.swap(good_left); w->right_pts.swap(good_right);
     w->left_ids.swap(good_ids_left); w->right_ids.swap(good_ids_right);

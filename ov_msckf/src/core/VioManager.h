@@ -133,6 +133,8 @@ public:
   bool stationary_update_accepted() const { return is_initialized_vio && did_zupt_update; }
 
   /// The ordered publisher must not expose a suspended state, even after propagation succeeds.
+  int recovery_kind() const { return stationary.recovery_kind(); }
+  double prior_speed() const { return propagated_speed; }
   bool pose_valid() const { return stationary.valid(); }
 
   /// Timestamp that the system was initialized at
@@ -290,6 +292,9 @@ protected:
   StereoLocalPose local_tracker;
   StereoRotationCheck rotation_check;
   StationaryRecovery stationary;
+  StereoLocalPose recovery_tracker;
+  double propagated_speed = -1;
+  int recovery_streak = 0;
   void finish_stationary_check(const ov_core::CameraData &message, bool zupt);
 
   // Good features that where used in the last update (used in visualization)

@@ -25,6 +25,7 @@ public:
   const Output &update(const Rig &rig, double stamp, const cv::Matx33d &R_wi, const cv::Vec3d &p, double speed, const cv::Mat &left,
                        const cv::Mat &right);
   const Output &output() const { return current; }
+  void request_recovery(double stamp) { active_until = std::max(active_until, stamp + .35); }
 
 private:
   friend class StereoTravelPose;
@@ -38,6 +39,7 @@ private:
   };
   // The travel channel owns a separate adjacent-frame reference.
   bool adjacent = false;
+  bool revisit = false;
   void start(const Output &origin, const Rig &rig, const cv::Matx33d &R_wi, const std::vector<cv::Mat> &left,
              const std::vector<cv::Mat> &right);
   bool measure(const Rig &rig, const cv::Matx33d &R_wi, const std::vector<cv::Mat> &left, const std::vector<cv::Mat> &right,
@@ -63,12 +65,21 @@ public:
     double transverse_mps = 0;
     int flow_tracks = 0, flow_inliers = 0, flow_cells = 0;
     bool updating_bias = false;
+    int turn_inliers = 0;
+    bool turn_confirmed = false;
+    cv::Vec3d turn_shift{};
+    double turn_yaw = 0;
+    double speed_adjustment = 0;
     enum Source { Base = 0, Stereo = 1, Bridge = 2, Bearing = 3 } source = Base;
   };
   struct Sample {
     cv::Matx33d R_wi;
     cv::Vec3d velocity, bias;
     bool robust = false;
+    bool turn_recovery = false;
+    bool adaptive = false;
+    double propagated_speed = -1;
+    int support = 0;
   };
   struct Observation {
     cv::Vec3d delta{};
@@ -77,7 +88,7 @@ public:
     bool bearing = false;
   };
   void reset();
-  const Output &output() const { return current; }
+  const Output &output() const { return corrected.stamp >= 0 ? corrected : current; }
   const Output &update(const StereoLocalPose::Rig &rig, const StereoLocalPose::Output &base, const Sample &sample, const cv::Matx33d *gyro,
                        const cv::Mat &left, const cv::Mat &right);
 
@@ -88,6 +99,18 @@ private:
                        const cv::Mat &left, double dt, Observation &obs);
   cv::Mat last_flow_image;
   double quiet_duration = 0;
+  double speed_error = 0, fast_time = 0;
+  // Keep this transform separate from the inertial propagation and
+  // short-baseline tracker. A revisit never becomes a second EKF update.
+  struct TurnState {
+    StereoLocalPose key;
+    double still = 0, last_turn = -1, last_check = -1, candidate = -1, confirmed = -1;
+    cv::Vec3d shift{}, target{}, proposed{}, pending{}, last_position{};
+    double yaw = 0, target_yaw = 0, proposed_yaw = 0;
+  } turn;
+  void recover_turn(const StereoLocalPose::Rig &rig, const Sample &sample, const cv::Matx33d *gyro, double dt,
+                    const cv::Mat &left, const cv::Mat &right);
+  Output corrected;
   StereoLocalPose vision;
   Output current;
   Sample previous;

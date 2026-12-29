@@ -21,7 +21,10 @@ public:
   void feed(const ov_core::ImuData &sample);
   Change begin_frame(double imu_end);
   bool update(const std::shared_ptr<State> &state, ov_core::TrackBase &tracker, const ov_core::CameraData &frame, bool zupt,
-              double gravity);
+              double gravity, const Eigen::Vector3d *visual_velocity = nullptr);
+  void enable_adaptive(bool enabled) { adaptive = enabled; }
+  double unsupported_time() const { return unsupported; }
+  int recovery_kind() const { return evidence; }
   bool valid() const { return !suspended; }
   int support = 0;
 
@@ -33,6 +36,15 @@ private:
 
   Change classify(const ov_core::ImuData &sample);
   bool quiet(double gravity);
+  bool verify_low_motion(const ov_core::CameraData &frame, double gravity);
+  bool adaptive = false;
+  int evidence = 0, consistent = 0;
+  struct Capture {
+    double stamp;
+    std::array<cv::Mat,2> images;
+  };
+  std::deque<Capture> history;
+  double verified_since = -1;
   std::mutex mutex;
   std::deque<ov_core::ImuData> pending, window;
   std::deque<unsigned> periods;

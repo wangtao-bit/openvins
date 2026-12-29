@@ -38,6 +38,8 @@ struct PreparedKltFrame {
   bool filter_stereo = false;
   bool recover_stereo = false;
   bool rotation_patch = false;
+  bool turn_recovery = false;
+  int turn_quota = 0;
   bool guided_recovery = false;
   bool bidirectional_recovery = false;
   Eigen::Matrix3d R_left_to_right = Eigen::Matrix3d::Identity();
@@ -98,6 +100,7 @@ protected:
   size_t recovery_frame = 0;
   size_t previous_pairs = 0;
   bool recovering = false;
+  int sparse_turns = 0, turn_hold = 0;
   /**
    * @brief Process a new monocular image
    * @param message Contains our timestamp, images, and camera ids
@@ -113,7 +116,7 @@ protected:
    */
   double last_ordered_stereo_time = -1.0;
   void feed_stereo(const CameraData &message, size_t msg_id_left, size_t msg_id_right, bool filter_failed_lk,
-                   const PreparedKltFrame &prepared, bool ordered_pipeline);
+                   PreparedKltFrame &prepared, bool ordered_pipeline);
   void recover_stereo(const CameraData &message, const PreparedKltFrame &prepared,
                       std::vector<cv::KeyPoint> &left, std::vector<size_t> &left_ids,
                       std::vector<cv::KeyPoint> &right, std::vector<size_t> &right_ids);

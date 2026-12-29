@@ -61,6 +61,24 @@ struct TravelTest {
     check(std::abs(estimator.output().yaw - .26) < 1.e-7, "yaw bound");
     estimator.reset();
     check(estimator.output().stamp < 0 && estimator.output().yaw == 0, "travel reset");
+    // A constant speed with matching propagation must not move the scale.
+    estimator.reset();
+    base = {};
+    base.stamp = 10.;
+    sample = {I, Vec3d(16, 0, 0), Vec3d(), true, true, true, 16., 4};
+    for (int i = 0; i < 70; ++i)
+      step(0, 0, &I);
+    check(estimator.output().speed_adjustment == 0., "false speed correction");
+    sample.propagated_speed = 16.1;
+    for (int i = 0; i < 30; ++i)
+      step(0, 0, &I);
+    check(estimator.output().speed_adjustment > 0 && estimator.output().speed_adjustment <= 1.5, "speed sign or bound");
+    step(0, 0, nullptr);
+    check(estimator.output().speed_adjustment == 0., "speed estimate crossed gyro gap");
+    sample.velocity = Vec3d(2., 0., 0.);
+    for (int i = 0; i < 65; ++i)
+      step(0, 0, &I);
+    check(estimator.output().speed_adjustment == 0., "fast observer active at low speed");
   }
 };
 } // namespace ov_msckf
@@ -179,4 +197,39 @@ int main() {
   check(!result.updating_bias && result.heading_bias == held, "motion contaminated bias");
   fast.reset();
   check(fast.output().heading_bias == Vec3d(), "bias survived reset");
+  // A physically stationary stereo view, with an erroneous translation
+  // and yaw in the input pose after a turn. One match is not sufficient.
+  sample = {I, Vec3d(), Vec3d(), true, true};
+  base = {};
+  base.stamp = 10;
+  for (int j = 0; j < 10; ++j)
+    step(left, &I);
+  Matx33d spin;
+  Rodrigues(Vec3d(0, 0, .20), spin);
+  sample.R_wi = spin;
+  step(dark, &spin);
+  const auto undo = spin.t();
+  Rodrigues(Vec3d(0, 0, .018), sample.R_wi);
+  base.position = {0.09, 0, 0};
+  // Let the simulated delayed state jump propagate with no valid
+  // visual observations, then present the original stereo pair.
+  for (int k = 0; k < 6; ++k) {
+    const auto prev = fast.output().position;
+    const auto during = step(dark, &I);
+    check(!during.turn_confirmed && !during.turn_inliers && norm(during.position - prev) <= .75 * .03 + 1.e-8,
+          "blackout yielded visual evidence or a pose jump");
+  }
+  result = step(left, &undo, .035);
+  check(!result.turn_confirmed && result.turn_inliers >= 16, "expected a single unconfirmed return");
+  check(result.turn_yaw == 0 && norm(result.turn_shift) < 1e-10, "corrected an unconfirmed return");
+  result = step(left, &I, .035);
+  check(result.turn_confirmed && result.turn_yaw < 0 && result.turn_shift[0] < 0, "wrong sign on confirmed revisit");
+  for (int j = 0; j < 16; ++j)
+    result = step(left, &I);
+  check(norm(result.position) < .01 && std::abs(.009 + result.yaw) < .003, "inaccurate stereo or yaw recovery");
+  const auto shift = result.turn_shift;
+  result = step(left, nullptr, .12);
+  check(!result.turn_confirmed && !result.turn_inliers && norm(result.turn_shift - shift) < 1e-7, "correction jumped across gap");
+  fast.reset();
+  check(!fast.output().turn_confirmed && norm(fast.output().turn_shift) == 0, "turn survived reset");
 }

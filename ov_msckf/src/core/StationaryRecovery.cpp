@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
 
 using namespace ov_msckf;
 using namespace ov_core;
@@ -75,7 +77,14 @@ StationaryRecovery::Change StationaryRecovery::begin_frame(double imu_end) {
   while (!pending.empty() && pending.front().timestamp <= end) {
     const auto &m = pending.front();
     const Change event = classify(m);
-    if (event != None || (!window.empty() && (m.timestamp <= window.back().timestamp || m.timestamp - window.back().timestamp > .004))) {
+    // PX4 integration metadata keeps the original 400 Hz gap check.
+    // For timestamp-only IMUs allow a continuous 100 Hz cadence.
+    const double gap_limit = adaptive && !m.gyro_dt_us && !m.accel_dt_us ? .014 : .004;
+    if (event != None ||
+        (!window.empty() && (m.timestamp <= window.back().timestamp || m.timestamp - window.back().timestamp > gap_limit))) {
+      history.clear();
+      consistent = 0;
+      verified_since = -1;
       window.clear();
       anchor_time = -1;
     }
@@ -184,12 +193,135 @@ void StationaryRecovery::check_support(double stamp, bool zupt, double speed) {
     suspended = true;
 }
 
-bool StationaryRecovery::update(const std::shared_ptr<State> &state, TrackBase &tracker, const CameraData &frame, bool zupt,
-                                double gravity) {
+static bool lowMotion(const cv::Mat &ref, const cv::Mat &now) {
+  using namespace cv;
+  if (ref.empty() || ref.size() != now.size() || ref.type() != CV_8UC1 || now.type() != CV_8UC1)
+    return false;
+  std::vector<Point2f> x, y, back;
+  goodFeaturesToTrack(ref, x, 140, .005, 12, noArray(), 5);
+  if (x.size() < 40)
+    return false;
+  std::vector<uchar> fwd, rev;
+  std::vector<float> err;
+  calcOpticalFlowPyrLK(ref, now, x, y, fwd, err, Size(15, 15), 2);
+  calcOpticalFlowPyrLK(now, ref, y, back, rev, noArray(), Size(15, 15), 2);
+  int ok = 0, small = 0;
+  std::array<bool, 12> cells{};
+  for (size_t i = 0; i < x.size(); ++i) {
+    if (!fwd[i] || !rev[i] || err[i] > 18 || norm(back[i] - x[i]) > .6 || norm(y[i] - x[i]) > 1.6)
+      continue;
+    ++ok;
+    small += norm(y[i] - x[i]) <= .8;
+    cells[4 * int(x[i].y * 3 / ref.rows) + int(x[i].x * 4 / ref.cols)] = true;
+  }
+  return ok >= 36 && ok * 10 >= 7 * int(x.size()) && small * 2 >= int(x.size()) && std::count(cells.begin(), cells.end(), true) >= 6;
+}
+bool StationaryRecovery::verify_low_motion(const CameraData &frame, double gravity) {
+  const double t = frame.timestamp;
+  if (!history.empty() && (!(t > history.back().stamp) || t - history.back().stamp > .075)) {
+    history.clear();
+    consistent = 0;
+  }
+  // Fixed time spacing in measurement time, irrespective of callback rate.
+  while (!history.empty() && t - history.front().stamp > .49)
+    history.pop_front();
+  if (frame.images.size() != 2 || frame.images[0].empty() || frame.images[0].size() != frame.images[1].size()) {
+    history.clear();
+    return false;
+  }
+  history.push_back({t, {frame.images[0].clone(), frame.images[1].clone()}});
+  while (history.size() > 50)
+    history.pop_front();
+  if (t - history.front().stamp < .42 || window.size() < 40 || end - window.back().timestamp > .014 || end - window.front().timestamp < .45)
+    return false;
+  Eigen::Vector3d g = Eigen::Vector3d::Zero(), a = g;
+  double gg = 0, aa = 0;
+  int count = 0;
+  for (auto it = window.rbegin(); it != window.rend() && it->timestamp >= end - .47; ++it) {
+    g += it->wm;
+    a += it->am;
+    gg += it->wm.squaredNorm();
+    aa += it->am.squaredNorm();
+    ++count;
+  }
+  if (count < 40)
+    return false;
+  g /= count;
+  a /= count;
+  // Only a candidate for a small velocity measurement. Vibration alone
+  // must not reset biases, clear landmarks, or authorize publication.
+  const double rate_var = gg / count - g.squaredNorm();
+  if (!(g.norm() < .02 && std::abs(a.norm() - gravity) < .25 && rate_var < .10 * .10 && aa / count - a.squaredNorm() < .55 * .55))
+    return false;
+  if (!lowMotion(history.front().images[0], frame.images[0]) || !lowMotion(history.front().images[1], frame.images[1]))
+    return false;
+  // During vibration, a small endpoint flow alone may be a coincidental
+  // return. Verify a second baseline in each eye and require inertial
+  // coverage throughout. Never use the vibration exception for a reset.
+  if (rate_var >= .08 * .08) {
+    const auto &earlier = history[history.size() / 3];
+    if (suspended || t - earlier.stamp < .24 || !lowMotion(earlier.images[0], frame.images[0]) ||
+        !lowMotion(earlier.images[1], frame.images[1]))
+      return false;
+  }
+  mean_w = g;
+  mean_a = a;
+  return true;
+}
+
+bool StationaryRecovery::update(const std::shared_ptr<State> &state, TrackBase &tracker, const CameraData &frame, bool zupt, double gravity,
+                                const Eigen::Vector3d *visual_velocity) {
   const double stamp = frame.timestamp;
   auto imu = state->_imu;
   const double speed = imu->vel().norm();
-  const bool rest = observe(stamp, tracker, frame, gravity);
+  bool rest = observe(stamp, tracker, frame, gravity);
+  evidence = 0;
+  // A normal ZUPT can occur between two unsupported images. Keep their
+  // baseline until real temporal tracks return, but never update twice.
+  bool visual_rest = false;
+  if (adaptive && (suspended || (!support && ((!zupt && unsupported > .18) || !history.empty()))) && state->_timestamp == stamp &&
+      imu->value().allFinite() && (speed < 1.25 || suspended)) {
+    visual_rest = verify_low_motion(frame, gravity);
+  } else {
+    history.clear();
+  }
+  // Keep the fixed-time baseline through successive weak frames. Require
+  // a second temporal comparison when the previous test did not pass.
+  bool corroborated = false;
+  if (visual_rest && !consistent && history.size() >= 8 && !suspended && unsupported > .4) {
+    const auto &mid = history[history.size() / 2];
+    corroborated = stamp - mid.stamp > .15 && lowMotion(mid.images[0], frame.images[0]) && lowMotion(mid.images[1], frame.images[1]);
+  }
+  consistent = visual_rest ? std::min(consistent + 1, 2) : 0;
+  if (!visual_rest)
+    verified_since = -1;
+  else if (verified_since < 0)
+    verified_since = stamp;
+  // A brief visual dropout with a finite state can be corrected in place.
+  // The EKF uses the measurement only when normal motion updates are absent.
+  if (adaptive && !suspended && !zupt && support == 0 && state->_timestamp == stamp && imu->value().allFinite()) {
+    const bool metric = visual_velocity && visual_velocity->allFinite() && visual_velocity->norm() < 1.5 && speed < 3.;
+    if (((consistent >= 2 || corroborated) && unsupported > .4) || metric) {
+      const bool anchored = consistent >= 2 || corroborated;
+      Eigen::Vector3d innovation = -imu->vel();
+      if (!anchored)
+        innovation += *visual_velocity;
+      // Increase uncertainty only in the direction of the conflict.
+      if (innovation.norm() > .06)
+        StateHelper::add_velocity_uncertainty(state, innovation * std::min(.65, .6 / innovation.norm()));
+      const double sigma = anchored ? .035 : .12;
+      const Eigen::MatrixXd H = Eigen::Matrix3d::Identity(), noise = Eigen::Matrix3d::Identity() * sigma * sigma;
+      StateHelper::EKFUpdate(state, {imu->v()}, H, innovation, noise);
+      evidence = anchored ? 1 : 2;
+    }
+  }
+  // After a real suspension, require additional sustained rest before
+  // the original local-restart path may reinitialize the filter.
+  if (suspended && visual_rest && verified_since >= 0 && stamp - verified_since >= .8) {
+    still = stamp - verified_since;
+    rest = true;
+  }
+
   // Avoid saving the result of an extended blind propagation as a new origin.
   if (!imu->value().allFinite())
     suspended = true;
@@ -197,7 +329,7 @@ bool StationaryRecovery::update(const std::shared_ptr<State> &state, TrackBase &
     anchor_position = imu->pos();
     have_position = true;
   }
-  check_support(stamp, zupt, speed);
+  check_support(stamp, zupt || evidence!=0, imu->vel().norm());
   bool reset = false;
   if (rest && have_position && stamp - last_reset > 2 && state->_timestamp == stamp && imu->value().allFinite()) {
     const double gyro_error = (mean_w - imu->bias_g()).norm();
@@ -242,6 +374,9 @@ bool StationaryRecovery::update(const std::shared_ptr<State> &state, TrackBase &
       imu->set_value(x);
       imu->set_fej(x);
       StateHelper::set_initial_covariance(state, cov, {imu});
+      history.clear();
+      consistent = 0;
+      verified_since = -1;
       reset = true;
       suspended = changed = false;
       last_support = last_reset = stamp;

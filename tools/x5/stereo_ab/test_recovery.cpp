@@ -54,6 +54,36 @@ struct Fixture : TrackKLT {
     return perf;
   }
 
+  void test_sparse_turn() {
+    geom.have_stereo_geometry = geom.filter_stereo = geom.rotation_patch = geom.recover_stereo = geom.turn_recovery = true;
+    const Eigen::Matrix3d R = Eigen::AngleAxisd(.18, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    geom.rotations.assign(2, R);
+    // Use different textures in the two eyes, preserving trackable
+    // motion in each while preventing real stereo correspondences.
+    cv::RNG(55).fill(frame.images[1], cv::RNG::UNIFORM, 0, 256);
+    for (int k = 1; k <= 7; ++k) {
+      if (k > 1 && k < 6) {
+        for (int i : {0, 1}) {
+          cv::Mat tmp;
+          cv::warpAffine(frame.images[i], tmp, cv::getRotationMatrix2D({160, 120}, -.18 * 180. / CV_PI, 1.), frame.images[i].size());
+          frame.images[i] = tmp;
+        }
+      }
+      frame.timestamp = k / 30.;
+      if (k == 6)
+        geom.rotations.assign(2, Eigen::Matrix3d::Identity());
+      if (k == 7)
+        geom.rotations.clear();
+      prepare(frame, geom);
+      feed_new_camera(frame, true, &geom);
+      if (k <= 4 || k >= 6)
+        check(geom.turn_quota == 0, "unexpected turn quota");
+      if (k == 5)
+        check(geom.turn_quota > num_features, "sparse rapid sequence missed");
+    }
+    check(sparse_turns == 0 && turn_hold == 0, "gap did not clear turn history");
+  }
+
   void test_rotation_topoff(bool blackout) {
     geom.have_stereo_geometry = geom.filter_stereo = geom.rotation_patch = true;
     const double angle = .18;
@@ -170,6 +200,7 @@ int main() {
   test_stereo_equalization();
   cv::setNumThreads(1);
   Fixture(-8, 0).test_equalized_pixels();
+  Fixture(-8, 0).test_sparse_turn();
   Fixture(-8, 0).test_topoff();
   Fixture(-8, 0).test_rotation_topoff(false);
   Fixture(-8, 0).test_rotation_topoff(true);

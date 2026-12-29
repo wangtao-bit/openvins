@@ -6,6 +6,7 @@
 #include "track/TrackBase.h"
 #include "utils/quat_ops.h"
 #include <stdexcept>
+#include <opencv2/imgproc.hpp>
 
 using namespace ov_msckf;
 using namespace Eigen;
@@ -139,7 +140,75 @@ static void recovery(bool traced) {
   check(StateHelper::get_full_covariance(f.state).llt().info() == Success, "non-positive recovery covariance");
 }
 
+static void adaptive_recovery() {
+  // 100 Hz raw IMU without PX4 integral counters. The original 400 Hz
+  // detector cannot supply rest evidence on this input.
+  Fixture f;
+  f.monitor.enable_adaptive(true);
+  cv::Mat texture(240, 320, CV_8U), right, black = cv::Mat::zeros(240, 320, CV_8U);
+  cv::RNG(73).fill(texture, cv::RNG::UNIFORM, 0, 255);
+  cv::warpAffine(texture, right, cv::Matx23d(1, 0, -6, 0, 1, 0), texture.size());
+  auto step = [&](const cv::Mat &left, const cv::Mat &second, bool vibration = false, bool supported = false, bool zupt = false) {
+    f.frame.timestamp = f.state->_timestamp = 10. + f.camera / 30.;
+    for (; f.tick * 3 <= f.camera * 10; ++f.tick) {
+      auto m = sample(10. + f.tick / 100., 0);
+      if (vibration)
+        m.am.x() += f.tick % 2 ? 1. : -1.;
+      f.monitor.feed(m);
+    }
+    f.frame.images = {left, second};
+    f.tracks.fill(f.camera++, "new");
+    f.monitor.begin_frame(f.frame.timestamp);
+    f.monitor.support = supported ? 1 : 0;
+    return f.monitor.update(f.state, f.tracks, f.frame, zupt, 9.81);
+  };
+  for (int i = 0; i < 32; ++i) {
+    step(texture, black);
+    check(!f.monitor.recovery_kind(), "one eye authorized rest");
+  }
+  for (int i = 0; i < 8; ++i)
+    step(black, black);
+  for (int i = 0; i < 8; ++i)
+    step(texture, right, true);
+  check(!f.monitor.valid(), "unverified vision bypassed suspension");
+  step(texture, right, false, true);
+  check(!f.monitor.valid(), "single visual update resumed suspended pose");
+  int resets = 0;
+  for (int i = 0; i < 65; ++i)
+    resets += step(texture, right);
+  check(resets == 1 && f.monitor.valid(), "sustained 100 Hz stereo rest did not resume");
+  check(f.state->_imu->vel().norm() < .02, "stationary velocity not restored");
+  auto value = f.state->_imu->value();
+  value(7) = .4;
+  f.state->_imu->set_value(value);
+  // An intervening standard zero-velocity update must not consume the
+  // image baseline, or cause a second velocity measurement at this stamp.
+  step(texture, right, false, false, true);
+  check(!f.monitor.recovery_kind(), "double update on standard ZUPT");
+  bool observed = false;
+  for (int i = 0; i < 35; ++i) {
+    step(texture, right);
+    observed |= f.monitor.recovery_kind() == 1;
+  }
+  check(observed && f.monitor.valid() && f.state->_imu->vel().norm() < .03, "missed low-motion velocity correction");
+  for (int i = 0; i < 18; ++i) {
+    cv::Mat moving;
+    cv::warpAffine(texture, moving, cv::Matx23d(1, 0, (i + 1) * 2, 0, 1, 0), texture.size(), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+    step(moving, right);
+    check(!f.monitor.recovery_kind(), "moving texture accepted as rest");
+  }
+  // A valid measured nonzero speed must remain a motion observation.
+  const Vector3d velocity(.28, 0, 0);
+  check(f.monitor.valid(), "premature suspension before visual correction");
+  f.frame.timestamp = f.state->_timestamp = 10. + f.camera / 30.;
+  f.monitor.begin_frame(f.frame.timestamp);
+  f.monitor.update(f.state, f.tracks, f.frame, false, 9.81, &velocity);
+  check(f.monitor.recovery_kind() == 2 && f.state->_imu->vel().x() > .1, "ignored metric visual velocity");
+}
+
 int main() {
+  cv::setNumThreads(1);
+  adaptive_recovery();
   timing(3780, 2500, Monitor::Timing);
   timing(5000, 2500, Monitor::None);
   timing(2500, 2500, Monitor::None);

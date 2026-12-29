@@ -129,7 +129,7 @@ Vec3d limited(const Vec3d &v, double max_norm) {
 
 // Stereo rays are not assumed to be parallel or rectified. Solve for the
 // closest point and reject weak parallax and poor two-eye reprojection.
-Points depths(const Rig &rig, const Pyramid &a, const Pyramid &b, const Pixels &x, bool adjacent) {
+Points depths(const Rig &rig, const Pyramid &a, const Pyramid &b, const Pixels &x, bool adjacent, bool revisit = false) {
   Pixels u, v, y;
   undistortPoints(x, u, rig.K[0], rig.D[0]);
   std::vector<Point3f> seeds;
@@ -149,7 +149,7 @@ Points depths(const Rig &rig, const Pyramid &a, const Pyramid &b, const Pixels &
       continue;
     const double z = r.cross(rig.t_rl).dot(n) / den;
     const Vec3d p = z * l + rig.t_rl;
-    if (!(z > 1.5 && z < 14 && p[2] > .1))
+    if (!(z > (revisit ? .55 : 1.5) && z < 14 && p[2] > .1))
       continue;
     const double dx = (p[0] / p[2] - r[0]) * rig.K[1](0, 0), dy = (p[1] / p[2] - r[1]) * rig.K[1](1, 1);
     if (dx * dx + dy * dy < .75 * .75)
@@ -199,10 +199,10 @@ void StereoLocalPose::start(const Output &origin, const Rig &rig, const Matx33d 
   anchor = {};
   const int minimum = adjacent ? 12 : anchor_minimum;
   Pixels corners;
-  goodFeaturesToTrack(left[0], corners, adjacent ? 280 : 240, .005, 11, noArray(), 5);
+  goodFeaturesToTrack(left[0], corners, revisit ? 400 : (adjacent ? 280 : 240), revisit ? .004 : .005, revisit ? 14 : 11, noArray(), 5);
   if (corners.size() < minimum)
     return;
-  const auto cloud = depths(rig, left, right, corners, adjacent);
+  const auto cloud = depths(rig, left, right, corners, adjacent || revisit, revisit);
   for (size_t i = 0; i < corners.size(); ++i) {
     if (cloud[i].z <= 0)
       continue;
@@ -225,23 +225,44 @@ bool StereoLocalPose::measure(const Rig &rig, const Matx33d &R_wi, const Pyramid
   // For adjacent travel, search without seeding from filter motion.
   // Check the resulting visual rotation against the gyro independently.
   const Matx33d prior = adjacent ? Matx33d::eye() : rig.R_ci * R_wi.t() * anchor.R_wi * rig.R_ci.t();
-  if (!near_identity(prior, .28))
+  if (!near_identity(prior, revisit ? .72 : .28))
     return false;
   std::vector<Point2d> initial;
-  projectPoints(anchor.points, prior, Vec3d(), rig.K[0], rig.D[0], initial);
+  Vec3d translation{};
+  if (revisit) {
+    // Convert the current IMU pose prediction into the camera frame.
+    translation = rig.t_ci - prior * rig.t_ci - rig.R_ci * R_wi.t() * (position - anchor.position);
+  }
+  projectPoints(anchor.points, prior, translation, rig.K[0], rig.D[0], initial);
+  // At large roll/pitch, merely predicting feature centers is inadequate.
+  // Align the patch appearance for optical flow only. Undo this image warp
+  // before the physical stereo depth and PnP checks on the original images.
+  const bool align = revisit && !near_identity(prior, .18);
+  Pyramid aligned;
+  Matx33d H;
+  if (align) {
+    H = rig.K[0] * prior * rig.K[0].inv();
+    Mat image;
+    warpPerspective(left[0], image, H, left[0].size(), INTER_LINEAR | WARP_INVERSE_MAP);
+    buildOpticalFlowPyramid(image, aligned, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
+    perspectiveTransform(initial, initial, H.inv());
+  }
   Pixels tracked(initial.begin(), initial.end());
-  auto ok = follow(anchor.pyramid, left, anchor.pixels, tracked, adjacent ? 3 : 2);
+  auto ok = follow(anchor.pyramid, align ? aligned : left, anchor.pixels, tracked, adjacent || revisit ? 3 : 2);
+  if (align)
+    perspectiveTransform(tracked, tracked, H);
   Pixels xy;
   std::vector<int> indices;
   for (size_t i = 0; i < ok.size(); ++i) {
-    if (ok[i]) {
+    if (ok[i] && (!align || (tracked[i].x >= 8 && tracked[i].y >= 8 && tracked[i].x < left[0].cols - 8 &&
+                             tracked[i].y < left[0].rows - 8))) {
       xy.push_back(tracked[i]);
       indices.push_back(int(i));
     }
   }
   if (xy.size() < minimum)
     return false;
-  const auto cloud = depths(rig, left, right, xy, adjacent);
+  const auto cloud = depths(rig, left, right, xy, adjacent || revisit, revisit);
   Points A, B;
   Pixels a, b;
   for (size_t k = 0; k < xy.size(); ++k) {
@@ -254,23 +275,38 @@ bool StereoLocalPose::measure(const Rig &rig, const Matx33d &R_wi, const Pyramid
   }
   Fit f, g;
   if (A.size() < minimum || !solve(rig, A, b, f, minimum) || !solve(rig, B, a, g, minimum) ||
-      !near_identity(g.R * f.R, adjacent ? .012 : .009) || (!adjacent && !near_identity(f.R * prior.t(), .025)) ||
-      norm(g.R * f.t + g.t) > (adjacent ? .065 : .035))
+      !near_identity(g.R * f.R, adjacent || revisit ? .012 : .009) ||
+      (!adjacent && !near_identity(f.R * prior.t(), revisit ? .055 : .025)) || norm(g.R * f.t + g.t) > (adjacent ? .065 : .035))
     return false;
   std::array<bool, 12> cells{};
   std::vector<double> errors;
+  Vec2d center{};
+  Matx22d scatter = Matx22d::zeros();
   for (size_t i = 0; i < A.size(); ++i) {
     double err = std::max(norm(f.projected[i] - Point2d(b[i])), norm(g.projected[i] - Point2d(a[i])));
-    if (!(err < 1.6))
+    if (!(err < (revisit ? 2. : 1.6)))
       continue;
     cells[4 * int(b[i].y * 3 / left[0].rows) + int(b[i].x * 4 / left[0].cols)] = true;
+    if (revisit) {
+      const Vec2d xy(b[i].x / left[0].cols, b[i].y / left[0].rows);
+      center += xy;
+      scatter += xy * xy.t();
+    }
     errors.push_back(err);
   }
-  if (errors.size() < minimum || errors.size() * 5 < A.size() * 3 || std::count(cells.begin(), cells.end(), true) < 5)
+  if (errors.size() < minimum || errors.size() * 5 < A.size() * 3 || std::count(cells.begin(), cells.end(), true) < (revisit ? 3 : 5))
     return false;
+  if (revisit) {
+    // Reject features confined to a small patch or one line.
+    center *= 1. / errors.size();
+    scatter = scatter * (1. / errors.size()) - center * center.t();
+    const double spread = trace(scatter);
+    if (!(spread > .004 && determinant(scatter) > .02 * spread * spread))
+      return false;
+  }
   auto mid = errors.begin() + errors.size() / 2;
   std::nth_element(errors.begin(), mid, errors.end());
-  if (!(*mid < .8))
+  if (!(*mid < (revisit ? 1.05 : .8)))
     return false;
   // Convert both camera motions to the IMU origin before averaging.
   const Vec3d delta = .5 * (f.R.t() * (rig.t_ci - f.t) + g.R * rig.t_ci + g.t) - rig.t_ci;
@@ -371,9 +407,114 @@ void StereoTravelPose::observe_bearing(const StereoLocalPose::Rig &rig, const Sa
   last_flow_image = filtered;
 }
 
+// Re-observe a quiet stereo keyframe after rapid, predominantly rotational
+// motion. The predicted pose only seeds LK. Both directions are independently
+// triangulated and solved, and two exposures must agree before moving the output.
+void StereoTravelPose::recover_turn(const StereoLocalPose::Rig &rig, const Sample &sample, const Matx33d *gyro, double dt, const Mat &left,
+                                    const Mat &right) {
+  const double t = current.stamp;
+  corrected = current;
+  auto &key = turn.key;
+  const bool continuous =
+      gyro && dt >= .01 && dt <= .05 && !left.empty() && left.size() == right.size() && left.type() == CV_8UC1 && right.type() == CV_8UC1;
+  const double speed = norm(sample.velocity);
+  Matx33d yaw;
+  Rodrigues(Vec3d(0., 0., turn.yaw), yaw);
+  const Vec3d prior_position = turn.last_position;
+  const Vec3d before = turn.shift;
+  if (continuous)
+    turn.shift += (yaw - Matx33d::eye()) * (current.position - prior_position);
+  turn.last_position = current.position;
+  if (!continuous || speed >= 2. || moving >= 4 ||
+      (key.anchor.stamp >= 0 && (t - key.anchor.stamp > 90. || norm(current.position - key.anchor.position) > 5.))) {
+    key.reset();
+    turn.still = 0;
+    turn.last_turn = turn.last_check = turn.candidate = turn.confirmed = -1;
+    turn.target = turn.shift;
+    turn.target_yaw = turn.yaw;
+  } else {
+    const bool quiet = speed < .10 && near_identity(*gyro, .25 * dt);
+    turn.still = quiet ? turn.still + dt : 0.;
+    if (!near_identity(*gyro, .13) && key.anchor.stamp >= 0)
+      turn.last_turn = t;
+    const bool store = key.anchor.stamp < 0 && turn.still >= .18 && (turn.last_check < 0 || t - turn.last_check >= .5);
+    const bool check = key.anchor.stamp >= 0 && turn.last_turn >= 0 && t - turn.last_turn < 5. &&
+                       norm(current.position - key.anchor.position) < .85 && speed < .8 && near_identity(*gyro, .26) &&
+                       near_identity(sample.R_wi.t() * key.anchor.R_wi, .7) &&
+                       t - turn.last_check >= (turn.confirmed >= 0 && t - turn.confirmed < .8 ? .10 : .03);
+    if (store || check) {
+      turn.last_check = t;
+      Pyramid l, r;
+      buildOpticalFlowPyramid(left, l, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
+      buildOpticalFlowPyramid(right, r, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
+      if (store) {
+        StereoLocalPose::Output origin;
+        origin.stamp = t;
+        origin.position = current.position + turn.shift;
+        key.revisit = true;
+        key.start(origin, rig, yaw * sample.R_wi, l, r);
+      } else {
+        Vec3d estimate = current.position + turn.shift;
+        Matx33d relative;
+        if (key.measure(rig, yaw * sample.R_wi, l, r, estimate, &relative)) {
+          const Vec3d diff = estimate - current.position;
+          Vec3d residual;
+          Rodrigues(key.anchor.R_wi * relative * sample.R_wi.t(), residual);
+          if (norm(diff - turn.shift) < .45 && norm(residual) < .055) {
+            corrected.turn_inliers = key.current.inliers;
+            if (turn.candidate >= 0 && t - turn.candidate < .28 && norm(diff - turn.proposed) < .045 &&
+                std::abs(residual[2] - turn.proposed_yaw) < .012) {
+              const Vec3d target = .5 * (diff + turn.proposed);
+              const double angle = .5 * (residual[2] + turn.proposed_yaw);
+              turn.target = (norm(target - turn.shift) > .04 || norm(turn.shift) > .01) ? target : turn.shift;
+              // The anchor also has yaw uncertainty. Split the disagreement
+              // rather than transferring the entire anchor error to the output.
+              turn.target_yaw = (std::abs(angle - turn.yaw) > .010 || std::abs(turn.yaw) > .003) ? .5 * angle : turn.yaw;
+              turn.confirmed = t;
+              corrected.turn_confirmed = true;
+            }
+            turn.candidate = t;
+            turn.proposed = diff;
+            turn.proposed_yaw = residual[2];
+          }
+        }
+      }
+    }
+    // Apply a short-lived target at a bounded rate. Strong rotation
+    // suspends the correction, and a timing gap drops its history.
+    if (turn.confirmed >= 0 && near_identity(*gyro, .26) && t - turn.confirmed < .32 && speed < .8) {
+      turn.pending = Vec3d();
+      turn.shift += limited(turn.target - turn.shift, .9 * dt);
+      turn.yaw += std::clamp(turn.target_yaw - turn.yaw, -.10 * dt, .10 * dt);
+    }
+  }
+  if (continuous && turn.last_turn >= 0 && t - turn.last_turn < 5. && speed < 1.5) {
+    // A delayed landmark update may relocate the whole filter state.
+    // Carry excess to later samples until superseded by a confirmed revisit.
+    const Vec3d expected = yaw * sample.velocity * dt;
+    const Vec3d step = current.position - prior_position + turn.shift - before + turn.pending;
+    const Vec3d bounded = norm(step - expected) > .75 * dt ? expected + limited(step - expected, .75 * dt) : step;
+    turn.shift += turn.pending + (bounded - step);
+    turn.pending = step - bounded;
+  } else if (continuous && norm(turn.pending) > 0.) {
+    const Vec3d release = limited(turn.pending, .75 * dt);
+    turn.shift += release;
+    turn.pending -= release;
+  } else {
+    turn.pending = Vec3d();
+  }
+  corrected.position += turn.shift;
+  corrected.yaw += turn.yaw;
+  corrected.turn_shift = turn.shift;
+  corrected.turn_yaw = turn.yaw;
+}
+
 void StereoTravelPose::reset() {
+  turn = {};
+  corrected = {};
   last_flow_image.release();
   quiet_duration = 0;
+  speed_error=fast_time=0;
   vision.reset();
   current = {};
   moving = agreements = 0;
@@ -412,8 +553,13 @@ const StereoTravelPose::Output &StereoTravelPose::update(const StereoLocalPose::
   else
     last_flow_image.release();
   integrate(base, sample, gyro, obs);
+  if (sample.turn_recovery)
+    recover_turn(rig, sample, gyro, dt, left, right);
+  else
+    corrected = {};
   current.elapsed_ms = 1000. * (getTickCount() - start) / getTickFrequency();
-  return current;
+  corrected.elapsed_ms = current.elapsed_ms;
+  return output();
 }
 
 void StereoTravelPose::integrate(const StereoLocalPose::Output &base, const Sample &sample, const Matx33d *gyro, const Observation &obs) {
@@ -506,6 +652,24 @@ void StereoTravelPose::integrate(const StereoLocalPose::Output &base, const Samp
         current.source = Output::Bearing;
       }
     }
+  }
+  // Short-horizon along-track speed from IMU propagation, reconciled
+  // gradually with the corrected EKF speed. Retain lateral corrections.
+  current.speed_adjustment = 0;
+  if (sample.adaptive && moving >= 4 && gyro && dt >= .01 && dt <= .05 && speed >= 12. && norm(previous.velocity) > 11.5 &&
+      sample.propagated_speed >= 0. && std::isfinite(sample.propagated_speed) && !base.matched) {
+    fast_time += dt;
+    // Decay stale innovations on a short time scale. When temporal
+    // support is sparse, keep their history but reduce the applied gain.
+    const double tau = sample.support >= 2 ? 3. : 4.5;
+    const double gain = sample.support >= 2 ? .7 : .3;
+    speed_error = std::clamp((speed_error + sample.propagated_speed - speed) * std::exp(-dt / tau), -1.5, 1.5);
+    const Vec3d along = normalize(previous.velocity + sample.velocity);
+    current.speed_adjustment = std::clamp(fast_time - .5, 0., 1.) * gain * speed_error;
+    for (int i = 0; i < 2; ++i)
+      dp[i] += along[i] * current.speed_adjustment * dt;
+  } else {
+    fast_time = speed_error = 0;
   }
   const double c = std::cos(old_yaw), s = std::sin(old_yaw);
   current.position += Vec3d(c * dp[0] - s * dp[1], s * dp[0] + c * dp[1], 0.);

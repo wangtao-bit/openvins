@@ -422,6 +422,8 @@ struct VioManagerOptions {
   bool stereo_local_pose = false;
   bool stereo_travel_pose = false;
   bool stereo_travel_robust = false;
+  bool stereo_turn_recovery = false;
+  bool stereo_adaptive_motion = false;
   bool rapid_rotation_noise = false;
   /// Check sustained stereo/gyro disagreement before increasing rapid-turn gyro uncertainty.
   bool stereo_rotation_check = false;
@@ -538,6 +540,12 @@ struct VioManagerOptions {
       parser->parse_config("stereo_local_pose", stereo_local_pose, false);
       parser->parse_config("stereo_travel_pose", stereo_travel_pose, false);
       parser->parse_config("stereo_travel_robust", stereo_travel_robust, false);
+      parser->parse_config("stereo_turn_recovery", stereo_turn_recovery, false);
+      parser->parse_config("stereo_adaptive_motion", stereo_adaptive_motion, false);
+      if (stereo_adaptive_motion && (!stereo_turn_recovery || !stationary_recovery))
+        throw std::runtime_error("stereo_adaptive_motion requires stereo_turn_recovery and stationary_recovery");
+      if (stereo_turn_recovery && (!stereo_travel_robust || !stereo_rotation_patch || !stereo_recovery))
+        throw std::runtime_error("stereo_turn_recovery requires stereo_travel_robust, stereo_rotation_patch and stereo_recovery");
       if (stereo_travel_robust && !stereo_travel_pose)
         throw std::runtime_error("stereo_travel_robust requires stereo_travel_pose");
       if (stereo_travel_pose && !stereo_local_pose)
@@ -590,6 +598,8 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - grid X by Y: %d by %d\n", grid_x, grid_y);
     PRINT_DEBUG("  - min px dist: %d\n", min_px_dist);
     PRINT_DEBUG("  - hist method: %d\n", (int)histogram_method);
+    PRINT_DEBUG("  - adaptive motion: %d\n", (int)stereo_adaptive_motion);
+    PRINT_DEBUG("  - stereo turn recovery: %d\n", (int)stereo_turn_recovery);
     PRINT_DEBUG("  - stereo travel robust: %d\n", (int)stereo_travel_robust);
     PRINT_DEBUG("  - stereo travel pose: %d\n", (int)stereo_travel_pose);
     PRINT_DEBUG("  - stereo local pose: %d\n", (int)stereo_local_pose);

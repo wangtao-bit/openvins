@@ -166,7 +166,9 @@ int main(int argc, char **argv) try {
     else if (option == "--initial-state" && i + 1 < argc) initial_state = argv[++i];
     else throw std::runtime_error("Unknown option: " + option);
   }
-  const bool e24 = argc >= 4 && std::string(argv[3]) == "E24";
+  const bool e26 = argc >= 4 && std::string(argv[3]) == "E26";
+  const bool e25 = e26 || (argc >= 4 && std::string(argv[3]) == "E25");
+  const bool e24 = e25 || (argc >= 4 && std::string(argv[3]) == "E24");
   const bool e23 = e24 || (argc >= 4 && std::string(argv[3]) == "E23");
   const bool e22 = e23 || (argc >= 4 && std::string(argv[3]) == "E22");
   const bool e21 = e22 || (argc >= 4 && std::string(argv[3]) == "E21");
@@ -181,7 +183,7 @@ int main(int argc, char **argv) try {
   const bool basic = group == "E1" || group == "E1G";
   const bool recovery = basic || group == "E2" || group == "E3" || group == "E4" || early;
   if (argc < 5 || (!recovery && (group.size() != 1 || std::string("ABCD").find(group[0]) == std::string::npos)))
-    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15|E18|E19|E20|E21|E22|E23|E24 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
+    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15|E18|E19|E20|E21|E22|E23|E24|E25|E26 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
   const fs::path root(argv[2]), out(argv[4]);
   auto yaml = std::make_shared<ov_core::YamlParser>(argv[1]);
   ov_core::Printer::setPrintLevel("WARNING");
@@ -203,6 +205,8 @@ int main(int argc, char **argv) try {
   op.stereo_local_pose = e22;
   op.stereo_travel_pose = e23;
   op.stereo_travel_robust = e24;
+  op.stereo_turn_recovery = e25;
+  op.stereo_adaptive_motion = e26;
   op.rapid_rotation_noise = rapid;
   op.stereo_rotation_patch = group == "E12" || group == "E13" || group == "E14" || group == "E15";
   op.startup_bias_sigma = (group == "E13" || group == "E14" || group == "E15") ? 0.04 : 0.10;
@@ -242,6 +246,8 @@ int main(int argc, char **argv) try {
     if (!travel || !travel_tum) throw std::runtime_error("Cannot open travel outputs");
     travel << "frame,cam_s,pose_stamp_ns,x,y,z,qx,qy,qz,qw,source,inliers,yaw_rad,ms";
     if (e24) travel << ",flow_tracks,flow_inliers,flow_cells,transverse_mps,bgx,bgy,bgz,updating_bias";
+    if (e25) travel << ",turn_quota,turn_inliers,turn_confirmed,shift_x,shift_y,shift_z,turn_yaw";
+    if (e26) travel << ",speed_adjustment_mps,propagated_speed_mps,recovery_kind";
     travel << '\n' << std::setprecision(17);
     travel_tum << std::setprecision(17);
   } else if (fs::exists(out / "travel.csv") || fs::exists(out / "travel.tum")) {
@@ -382,6 +388,12 @@ int main(int argc, char **argv) try {
         for (double x : u.heading_bias.val) travel << ',' << x;
         travel << ',' << u.updating_bias;
       }
+      if (e25) {
+        travel << ',' << prepared.turn_quota << ',' << u.turn_inliers << ',' << u.turn_confirmed;
+        for (double x : u.turn_shift.val) travel << ',' << x;
+        travel << ',' << u.turn_yaw;
+      }
+      if (e26) travel << ',' << u.speed_adjustment << ',' << sys.prior_speed() << ',' << sys.recovery_kind();
       travel << '\n';
       travel_tum << '\n';
     }
