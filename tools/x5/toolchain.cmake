@@ -1,6 +1,8 @@
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
-set(CMAKE_SYSROOT "$ENV{X5_SYSROOT}")
+# Preserve the selected sysroot when Ninja regenerates outside build.sh.
+set(XINGJI_SYSROOT "$ENV{X5_SYSROOT}" CACHE PATH "RDK X5 compiler sysroot")
+set(CMAKE_SYSROOT "${XINGJI_SYSROOT}")
 set(CMAKE_CXX_COMPILER clang++)
 set(CMAKE_CXX_COMPILER_TARGET aarch64-linux-gnu)
 set(CMAKE_CXX_COMPILER_EXTERNAL_TOOLCHAIN "${CMAKE_SYSROOT}/usr")

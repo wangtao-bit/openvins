@@ -1,4 +1,6 @@
-# X5 双目匹配离线对照
+# 行迹 Xingji VIO · 双目定位回放
+
+[架构与回归验收](../../../docs/migration.md) · 新程序为 `xingji_replay`，旧命令 `stereo_ab` 仍可用。
 
 [E26 自适应运动恢复](E26_REPORT.md) 复核过山车停靠、重新起步与高速纵向速度修正。回放组为 `E26`，ROS 2 新开关 `stereo_adaptive_motion` 默认关闭。
 
@@ -21,10 +23,10 @@
 在本机仓库根目录执行。需要 C++17、CMake、Ninja、Ceres、OpenCV（含 aruco）、Boost 和 Python 3。这个目标不依赖 ROS，不替换板端程序。
 
 ```bash
-cmake -S tools/x5/stereo_ab -B /tmp/ov-ab-native -G Ninja -DCMAKE_CXX_COMPILER=g++ \
+cmake -S . -B /tmp/xingji-host -G Ninja -DCMAKE_CXX_COMPILER=g++ \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE='-O1 -DNDEBUG'
-cmake --build /tmp/ov-ab-native -j3
-ctest --test-dir /tmp/ov-ab-native --output-on-failure
+cmake --build /tmp/xingji-host -j3
+ctest --test-dir /tmp/xingji-host --output-on-failure
 ```
 
 输入为同一目录下的 `cam0/<纳秒>.bmp`、`cam1/<纳秒>.bmp` 和 `imu0.csv`（首行表头，之后为时间戳 ns、三轴角速度 rad/s、三轴加速度 m/s²）。可以在七列之后按顺序追加 `gyro_dt_us,accel_dt_us,gyro_cal,accel_cal`，表头需带这四个列名。前两列是 PX4 陀螺仪和加速度计的积分周期（微秒），后两列为相应标定计数。旧七列文件仍可回放，无法据此识别积分周期或计数变化。按时间排序后一一配对，左右帧数不同或时间差超过 1 ms 时拒绝运行。按左图时间加标定时差送入 IMU，跳过 IMU 范围外的图像。以下示例中，只有 20:21 的录制方向相对当前标定旋转了 180°，因此两目都要转正。
@@ -34,7 +36,7 @@ set -e
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 out=$(mktemp -d)
 echo "$out"
-bin=/tmp/ov-ab-native/stereo_ab
+bin=/tmp/xingji-host/xingji_replay
 cfg=config/x5_fc_rt/estimator_config.yaml
 for group in A B C D; do
   "$bin" "$cfg" "$HOME/x5-kalibr/imucam-20261211-202132" "$group" "$out/202132/$group" --rotate180

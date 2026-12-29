@@ -1,4 +1,8 @@
-# 在 PC 上为 RDK X5 构建 OpenVINS
+# 行迹 Xingji VIO · RDK X5 交叉编译
+
+[架构和迁移说明](../../docs/migration.md) · [E26 回放验收](stereo_ab/E26_REPORT.md)
+
+新构建的 ROS 2 包名是 `xingji_vio`，可执行文件为 `bin/xingji_node`。已有 X5 系统使用 `run-live` 或 `start-bench` 即可继续沿用原来的话题、锁和日志路径。直接用 `ros2 launch xingji_vio stereo.launch.py` 时默认使用 `/xingji` 命名空间。两种入口不能同时启动。
 
 [E16 优化方案与论文详解](stereo_ab/E16_OPTIMIZATION.md) · [板端启动与旧版恢复](E16_DEPLOYMENT.md) · [定位、录制和回放](FOREGROUND.md)
 

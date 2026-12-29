@@ -1,4 +1,4 @@
-"""Refine relative translation in an ordered OpenVINS replay using measured four-view tracks."""
+"""Refine relative translation in an ordered Xingji VIO replay using measured four-view tracks."""
 
 import argparse, csv
 from pathlib import Path

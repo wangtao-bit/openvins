@@ -1,0 +1,18 @@
+include("${CMAKE_CURRENT_LIST_DIR}/Engine.cmake")
+find_package(Ceres REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgcodecs imgproc video calib3d features2d aruco)
+find_package(Boost REQUIRED COMPONENTS system filesystem thread date_time)
+add_library(xingji_platform INTERFACE)
+target_compile_definitions(xingji_platform INTERFACE ROS_AVAILABLE=0 ENABLE_ARUCO_TAGS=1 XINGJI_REPLAY)
+target_link_libraries(xingji_platform INTERFACE Ceres::ceres ${OpenCV_LIBS} Boost::system Boost::filesystem Boost::thread Boost::date_time)
+xingji_engine()
+add_executable(xingji_replay "${XINGJI_ROOT}/apps/replay/main.cpp" "${XINGJI_ROOT}/apps/replay/recording.cpp" "${XINGJI_ROOT}/apps/replay/audit.cpp" "${XINGJI_ROOT}/apps/replay/local_map_matcher.cpp")
+target_link_libraries(xingji_replay PRIVATE Xingji::Engine)
+# Archived runbooks invoke this path directly.
+add_custom_command(TARGET xingji_replay POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE_NAME:xingji_replay>" "${CMAKE_CURRENT_BINARY_DIR}/stereo_ab")
+add_custom_target(stereo_ab DEPENDS xingji_replay)
+include(CTest)
+if(BUILD_TESTING)
+  include("${XINGJI_ROOT}/cmake/Tests.cmake")
+endif()

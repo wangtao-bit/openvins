@@ -5,7 +5,7 @@ Panels:
     Property Tree Widget:
       Expanded:
         - /Global Options1
-        - /OpenVINS Live Path1
+        - /Xingji Live Path1
         - /MSCKF 更新点1
       Splitter Ratio: 0.5
     Tree Height: 795
@@ -40,7 +40,7 @@ Visualization Manager:
       Length: 0.30000001192092896
       Line Style: Billboards
       Line Width: 0.009999999776482582
-      Name: OpenVINS Live Path
+      Name: Xingji Live Path
       Offset:
         X: 0
         Y: 0

@@ -254,7 +254,7 @@ def collect(args, ros_arguments):
     recorder = None
     failed = True
     try:
-        node = rclpy.create_node('openvins_repeatability')
+        node = rclpy.create_node('xingji_repeatability')
         qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=args.depth,
                          reliability=ReliabilityPolicy.RELIABLE if args.reliable else ReliabilityPolicy.BEST_EFFORT,
                          durability=DurabilityPolicy.VOLATILE)

@@ -1,14 +1,25 @@
 """Check replay alignment and pool counts (not per-frame percentages)."""
 import argparse
+from functools import lru_cache
 import csv
 import math
 from collections import deque
 from pathlib import Path
 from statistics import median
 
-REGULARIZED = ('E1G', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24', 'E25', 'E26')
-MOTION = ('E7', 'E8', 'E9', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24', 'E25', 'E26')
-EARLY = ('E5', 'E6', *MOTION)
+# E16 and E17 are board releases that use E15 replay semantics.
+REVISIONS = (*range(1, 16), *range(18, 27))
+
+
+@lru_cache(maxsize=None)
+def profiles_since(stage):
+    return tuple(f'E{i}' for i in REVISIONS if i >= stage)
+
+
+REGULARIZED = ('E1G', *profiles_since(10))
+MOTION = profiles_since(7)
+EARLY = profiles_since(5)
+ALL_PROFILES = ('A', 'B', 'C', 'D', 'E1', 'E1G', *profiles_since(2))
 
 
 def read(path):
@@ -61,7 +72,7 @@ def check_regularization(run, group, frames, first_stamp):
             not all(math.isfinite(x) and x >= 0 for x in (sigma, proposed, used))):
         raise ValueError(f'{run}: invalid bias diagnostic')
     applied = int(r['applied'])
-    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group in ("E15", "E18", "E19", "E20", "E21", "E22", "E23", "E24", "E25", "E26") else 0.6) and used < proposed):
+    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group in profiles_since(15) else 0.6) and used < proposed):
         raise ValueError(f'{run}: unsupported bias regularization')
     if not applied and used != proposed:
         raise ValueError(f'{run}: changed bias step without regularization')
@@ -185,10 +196,10 @@ def check_backend(run, group, frames):
     trace = read(run / 'drift.csv')
     if len(trace) != len(frames):
         raise ValueError(f'{run}: incomplete backend trace')
-    if group in ('E22', 'E23', 'E24', 'E25', 'E26'):
+    if group in profiles_since(22):
         check_local(run, frames, trace)
-    if group in ('E23', 'E24', 'E25', 'E26'):
-        check_travel(run, frames, trace, group in ('E24', 'E25', 'E26'), group in ('E25', 'E26'), group == 'E26')
+    if group in profiles_since(23):
+        check_travel(run, frames, trace, group in profiles_since(24), group in profiles_since(25), group == 'E26')
     last_recovery = -math.inf
     recent = deque(maxlen=3)
     slow = deque(maxlen=5)
@@ -196,7 +207,7 @@ def check_backend(run, group, frames):
         at = f'{run}: {f["update_ns"]}'
         if abs(float(d['cam_s']) - int(f['update_ns']) * 1e-9) > 1e-6:
             raise ValueError(f'{at}: backend timestamp mismatch')
-        if group in ('E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24', 'E25', 'E26'):
+        if group in profiles_since(18):
             if (int(d['pose_valid']) == 0) != (int(d['pose_stamp_ns']) < 0):
                 raise ValueError(f'{at}: suspended pose and output stamp disagree')
             if int(d['stationary_reset']) and (not int(d['pose_valid']) or float(d['still_s']) < .8):
@@ -247,7 +258,7 @@ def check_backend(run, group, frames):
                 last_recovery = stamp
                 recent.clear()
             slow_sigma = 0
-            if group in ('E21', 'E22', 'E23', 'E24', 'E25', 'E26'):
+            if group in profiles_since(21):
                 slow_sigma = float(f['slow_sigma_mps'])
                 speed = float(f['slow_speed_mps'])
                 disagreement = float(f['slow_difference_mps'])
@@ -310,7 +321,7 @@ def checked_runs(root, groups):
         stamps = [(f['update_ns'], f['right_ns'], f['imu_count'], f.get('blackout', '0')) for f in frames]
         if not init or not stamps or not matches:
             raise ValueError(f'{run}: incomplete replay')
-        if group in ('E20', 'E21', 'E22', 'E23', 'E24', 'E25', 'E26') and any(not 0 <= float(f['raw_weight']) <= 1 for f in frames):
+        if group in profiles_since(20) and any(not 0 <= float(f['raw_weight']) <= 1 for f in frames):
             raise ValueError(f'{run}: invalid stereo raw weight')
         check_startup(run, group, frames)
         first_stamp = init.splitlines()[0].split()[1].decode()
@@ -318,7 +329,7 @@ def checked_runs(root, groups):
         prior = (run / 'pre_update.txt').read_bytes() if need_prior else init
         if not prior or prior.splitlines()[0] != init.splitlines()[0]:
             raise ValueError(f'{run}: missing or misaligned pre-update snapshot')
-        treatment = (changed, bool(changed and group in ('E13', 'E14', 'E15', 'E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24', 'E25', 'E26')))
+        treatment = (changed, bool(changed and group in profiles_since(13)))
         if post.setdefault(treatment, init) != init:
             raise ValueError(f'{run}: inconsistent state after identical first-update treatment')
         if reference is None:
@@ -422,7 +433,7 @@ def main():
     parser.add_argument('-o', '--output', type=Path, required=True)
     args = parser.parse_args()
     rows = []
-    groups = [g for g in ('A', 'B', 'C', 'D', 'E1', 'E1G', 'E2', 'E3', 'E4', *EARLY) if any((r / g).is_dir() for r in args.runs)]
+    groups = [g for g in ALL_PROFILES if any((r / g).is_dir() for r in args.runs)]
     if len(groups) < 2 or (set(groups) & set('ABC') and not set('ABC').issubset(groups)):
         parser.error('Expected at least two groups; A/B/C must be compared together')
     pooled = {key: ([], []) for key in groups}
