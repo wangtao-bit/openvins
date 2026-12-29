@@ -12,25 +12,36 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 
-PORTS = ((6, '0x32'), (4, '0x33'))
+# The replacement stereo pair has the opposite address assignment.
+PORT_LAYOUTS = (
+    ((6, '0x32'), (4, '0x33')),
+    ((6, '0x33'), (4, '0x32')),
+)
+LINES_PER_SECOND = 84000
 FRAMES = 60
 
 
 def check_exposure():
-    for port, (bus, addr) in enumerate(PORTS):
+    ports = []
+    for port, bus in enumerate((6, 4)):
         status = Path(f'/sys/class/misc/port_{port}/status')
         cfg = dict(line.replace(' ', '').split(':', 1) for line in
                    (status / 'cfg').read_text().splitlines() if ':' in line)
-        expected = {'sensor_name': 'sc132gs', 'bus_num': str(bus), 'sensor_addr': addr,
-                    'mode': '1-LINEAR', 'lines_per_second': '84000', 'reg_width': '16'}
+        expected = {'sensor_name': 'sc132gs', 'bus_num': str(bus),
+                    'mode': '1-LINEAR', 'lines_per_second': str(LINES_PER_SECOND), 'reg_width': '16'}
         if any(cfg.get(k) != v for k, v in expected.items()):
-            sys.exit(f'端口 {port} 的传感器、地址或模式与此板不符，不访问 I²C。')
+            sys.exit(f'端口 {port} 的传感器、总线或模式与此板不符，不访问 I²C。')
+        ports.append((bus, cfg.get('sensor_addr', '').lower()))
+    if tuple(ports) not in PORT_LAYOUTS:
+        sys.exit(f'双目地址组合未验证 {ports}，不访问 I²C。')
+
+    for port, (bus, addr) in enumerate(ports):
         # Set only the 16-bit register pointer, then read 0x3e00..0x3e02.
         data = subprocess.check_output(['/usr/sbin/i2ctransfer', '-y', str(bus),
                                         f'w2@{addr}', '0x3e', '0x00', 'r3'], timeout=2)
         hi, mid, lo = (int(x, 16) for x in data.split())
         lines = ((hi & 15) << 12) | (mid << 4) | (lo >> 4)
-        print(f'端口 {port}：{lines} 行，曝光 {1000 * lines / int(cfg["lines_per_second"]):.3f} ms')
+        print(f'端口 {port}（I²C {bus}, {addr}）：{lines} 行，曝光 {1000 * lines / LINES_PER_SECOND:.3f} ms')
         if lines != 84:
             sys.exit('曝光不是 1 ms，请检查相机启动日志。')
 

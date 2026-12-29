@@ -33,11 +33,10 @@ cp "$X5_SYSROOT/usr/share/doc/libceres2/copyright" "$out/licenses/Ceres"
 install -m644 "$dir/env.bash" "$out/"
 install -m755 "$dir/realtime/"{run-live,start-bench,record-shake} "$out/"
 install -m644 "$dir/realtime/"{record_shake.py,check_stereo.py,x5-live-path.rviz,x5-dds.xml} "$out/"
-install -m644 "$dir/FOREGROUND.md" "$out/"
+install -m644 "$repo/启动文档.md" "$repo/标定文档.md" "$out/"
 if [[ -f "$dir/realtime/record_long.cpp" ]]; then
     install -m755 "$base/build/record_long" "$out/bin/"
     install -m755 "$dir/realtime/record-long" "$out/"
-    install -m644 "$dir/RECORD-LONG.md" "$out/"
 fi
 file "$out/bin/xingji_node"
 # Only the generated prefix is mirrored. Never follow a redirected destination.

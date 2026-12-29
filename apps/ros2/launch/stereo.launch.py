@@ -19,7 +19,7 @@ DEFAULTS = {
     'use_px4_imu': 'true',
     'use_stereo': 'true',
     'max_cameras': '2',
-    'publish_track_preview': 'false',
+    'publish_track_preview': 'true',
 }
 
 
@@ -42,7 +42,7 @@ def launch_nodes(context):
     tracking = Node(package='xingji_vio', executable='xingji_node', namespace=namespace,
                     parameters=[settings], output='screen',
                     condition=IfCondition(LaunchConfiguration('enabled')))
-    topics = ('pathimu', 'trackhist/compressed')
+    topics = ('odomimu', 'pathimu', 'trackhist/compressed')
     prefix = namespace.perform(context).strip('/')
     remaps = [(f'/xingji/{topic}', '/' + '/'.join(filter(None, (prefix, topic)))) for topic in topics]
     display = Node(package='rviz2', executable='rviz2',

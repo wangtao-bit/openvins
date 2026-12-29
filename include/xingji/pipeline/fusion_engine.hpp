@@ -98,7 +98,7 @@ public:
                         xingji::sensing::PreparedStereoFrame* prepared = nullptr, size_t pending_pairs = 0) {
         process_frontend(message, prepared, pending_pairs);
         if (params.stereo_local_pose && prepared)
-            update_local_pose(message, *prepared);
+            update_local_pose(message, *prepared, pending_pairs);
     }
 
     /// Read by the ordered estimator thread before handing off the immutable pose snapshot.
@@ -248,7 +248,7 @@ protected:
     bool need_stereo_support = false;
     VelocityRecovery motion_recovery;
     void update_local_pose(const xingji::sensing::ImageBatch& message,
-                           const xingji::sensing::PreparedStereoFrame& prepared);
+                           const xingji::sensing::PreparedStereoFrame& prepared, size_t pending_pairs);
     MotionPoseTracker travel_tracker;
     LocalPoseTracker::Rig local_rig;
     LocalPoseTracker local_tracker;

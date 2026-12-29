@@ -16,6 +16,7 @@ foreach(suite grid_fast rotation_patch single_track_weight gravity_projection in
   xingji_test(${suite} ${suite})
 endforeach()
 xingji_test(odometry odometry)
+xingji_test(stereo_backlog stereo_backlog)
 xingji_test(probe_lifetime probe)
 xingji_test(replay_profiles profiles)
 add_test(NAME x5_default_profile COMMAND test_profiles

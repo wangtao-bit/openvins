@@ -62,7 +62,7 @@ RosBridge::RosBridge(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<FusionE
     node->get_parameter_or("publish_track_preview", preview, false);
     if (ordered && preview)
         preview_jpeg = node->create_publisher<sensor_msgs::msg::CompressedImage>(
-            "trackhist/compressed", rclcpp::SensorDataQoS().keep_last(1));
+            "trackhist/compressed", rclcpp::QoS(1).reliable());
 }
 
 void RosBridge::setup_subscribers(std::shared_ptr<xingji::sensing::ConfigReader> parser) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xingji/motion/local_pose_tracker.hpp"
+#include "xingji/diagnostics/frame_performance.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -458,7 +459,12 @@ void MotionPoseTracker::recover_turn(const LocalPoseTracker::Rig& rig, const Sam
             norm(current.position - key.anchor.position) < .85 && speed < .8 && near_identity(*gyro, .26) &&
             near_identity(sample.R_wi.t() * key.anchor.R_wi, .7) &&
             t - turn.last_check >= (turn.confirmed >= 0 && t - turn.confirmed < .8 ? .10 : .03);
-        if (store || check) {
+        // A revisit is optional. While behind, keep tracking every frame and
+        // applying confirmed corrections, but wait to launch a new stereo search.
+        if ((store || check) && !sample.defer_revisit) {
+            using Perf = xingji::sensing::FramePerformance;
+            auto* timing = Perf::current();
+            const auto begin = timing ? Perf::Clock::now() : Perf::Time{};
             turn.last_check = t;
             Pyramid l, r;
             buildOpticalFlowPyramid(left, l, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
@@ -500,6 +506,8 @@ void MotionPoseTracker::recover_turn(const LocalPoseTracker::Rig& rig, const Sam
                     }
                 }
             }
+            if (timing)
+                timing->spans.push_back({store ? "turn_anchor" : "turn_match", begin, Perf::Clock::now()});
         }
         // Apply a short-lived target at a bounded rate. Strong rotation
         // suspends the correction, and a timing gap drops its history.

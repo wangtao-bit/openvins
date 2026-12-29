@@ -85,7 +85,7 @@ void RosBridge::pose_output_loop() {
     }
 }
 
-void RosBridge::publish_state(double camera_time, double imu_time) {
+void RosBridge::publish_state(double camera_time, double imu_time, bool live) {
     const auto state = _app->get_state();
     const auto imu = state->_imu;
     auto clear_output = [this] {
@@ -168,7 +168,7 @@ void RosBridge::publish_state(double camera_time, double imu_time) {
             set_rotation(tf.transform.rotation, Eigen::Quaterniond(calib->quat()));
         }
     }
-    if (ordered && (last_path_sample < 0 || frames_done % 30 == 0)) {
+    if (live && ordered && (last_path_sample < 0 || frames_done % 30 == 0)) {
         PRINT_INFO(XINGJI_TEXT("[odomimu] %.6f position (m) = %.3f, %.3f, %.3f | speed = %.3f m/s\n",
                                "【里程计】%.6f 秒，位置（米）= %.3f, %.3f, %.3f，速度 = %.3f 米/秒\n"),
                    imu_time, pose.position.x, pose.position.y, pose.position.z, sample->linear.norm());
@@ -180,7 +180,7 @@ void RosBridge::publish_state(double camera_time, double imu_time) {
         auto& point = live_path.emplace_back();
         point.header = odom.header;
         point.pose = pose;
-        if (path_requested) {
+        if (live && path_requested) {
             snapshot->path.header = odom.header;
             snapshot->path.poses.assign(live_path.begin(), live_path.end());
         }
@@ -200,6 +200,12 @@ void RosBridge::publish_state(double camera_time, double imu_time) {
         std::lock_guard<std::mutex> lock(pose_mutex);
         if (pending_pose)
             ++pose_replaced;
+        if (!live) {
+            // Keep the local trajectory, but never stream a backlog of stale poses.
+            ++pose_replaced;
+            pending_pose.reset();
+            return;
+        }
         pending_pose.swap(snapshot);
     }
     pose_ready.notify_one();

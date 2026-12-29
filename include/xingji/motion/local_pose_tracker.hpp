@@ -80,6 +80,7 @@ public:
         bool adaptive = false;
         double propagated_speed = -1;
         int support = 0;
+        bool defer_revisit = false;
     };
     struct Observation {
         cv::Vec3d delta{};

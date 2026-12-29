@@ -79,7 +79,7 @@ stereo_epipolar_filter: true
 stereo_recovery: true
 # E2: opt-in guided matching and sparse-track replenishment; benchmark X5 timing before enabling.
 stereo_guided_recovery: false
-# E12: warp temporal patches on rapid turns. See stereo_ab README for E10 rollback.
+# E12: warp temporal patches on rapid turns.
 stereo_rotation_patch: true
 single_track_step_m: 0.05 # E14: downweight unusually large single-feature MSCKF updates
 # E3 requires guided recovery. Keep it off for the X5 bench profiles.

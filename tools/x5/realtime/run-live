@@ -26,9 +26,10 @@ parent="$HOME/xingji-bags"
 mkdir -p "$parent"
 out=$(mktemp -d "$parent/xingji-run-XXXXXX")
 export XINGJI_DRIFT_TRACE=1 XINGJI_CONSOLE_LANG=zh
-profile_args=(-p "frame_profile_path:=$out/frames.csv" -p "trajectory_path:=$out/trajectory.bin")
+# Preview images are encoded only while a subscriber is connected.
+profile_args=(-p "frame_profile_path:=$out/frames.csv" -p "trajectory_path:=$out/trajectory.bin"
+              -p publish_track_preview:=true)
 if [[ ${1:-} == --diagnose ]]; then
-  profile_args+=(-p publish_track_preview:=true)
   # 96 stereo pairs of 1280x640 mono8 occupy 150 MiB.
   if (( $(df -Pk "$parent" | awk 'END {print $4}') < 200000 || $(awk '/MemAvailable:/ {print $2}' /proc/meminfo) < 400000 )); then
     echo '当前 RAM 或磁盘空间不足，不缓存原始图像；继续记录逐帧日志。' >&2

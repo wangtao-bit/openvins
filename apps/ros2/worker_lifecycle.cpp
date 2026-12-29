@@ -113,7 +113,7 @@ void RosBridge::stop_ordered() {
             "ordered: imu_rx=%zu imu_fed=%zu max_imu_gap_ms=%.3f cam_accepted=%zu frames_done=%zu queue_peak=%zu rate_skips=%zu skew_skips=%zu overload_skips_total=%zu",
             "【退出统计】惯性数据：收到=%zu 条，送入估计器=%zu 条，最大间隔=%.3f 毫秒；双目图像：接收=%zu 对，处理完成=%zu 对，队列峰值=%zu 对；按频率跳过=%zu 对，时间不同步跳过=%zu 对，累计过载跳帧=%zu 对"),
         imu_count, imu_fed, largest_imu_gap * 1000, cam_count, frames_done, max_depth, rate_skips, skew_skips,
-        overload_skips);
+        backlog_policy.skips());
 }
 
 namespace {
@@ -148,6 +148,7 @@ void RosBridge::ordered_fault(const char* reason) {
             {"IMU buffer full; camera stalled", "惯性缓冲区已满，相机输入停滞"},
             {"non-increasing stereo stamp", "双目图像时间戳未递增"},
             {"no IMU during stereo startup", "启动双目处理时未收到惯性数据"},
+            {"stereo backlog exceeded time limit", "双目积压时间超过 1.2 秒"},
             {"stereo queue full; worker overloaded", "双目图像队列已满，估计线程处理不过来"},
             {"non-increasing calibrated camera to IMU time boundary", "校准后的相机到惯性时间边界未递增"},
             {"invalid calibrated camera to IMU time boundary", "校准后的相机到惯性时间边界无效"},

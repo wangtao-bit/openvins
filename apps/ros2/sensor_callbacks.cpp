@@ -358,7 +358,17 @@ void RosBridge::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr ms
         }
         // DDS discovery can bring the camera online before the first IMU sample.
         // Hold a bounded startup window until its measurement-time coverage is known.
-        if (camera_queue.size() >= (newest_imu < 0 ? 64u : 24u))
+        if (!camera_queue.empty() && backlog_policy.expired(timestamp - camera_queue.front().timestamp))
+            return ordered_fault("stereo backlog exceeded time limit");
+        // The IMU FIFO is untouched. The estimator consumes the complete
+        // interval through the next retained image, including skipped times.
+        if (const auto i = backlog_policy.redundant(camera_queue, newest_imu - coverage_offset)) {
+            camera_queue.erase(camera_queue.begin() + i);
+            if (profile_enabled)
+                pending_profile.erase(pending_profile.begin() + i);
+            backlog_policy.dropped();
+        }
+        if (camera_queue.size() >= (newest_imu < 0 ? 64u : StereoBacklog::limit))
             return ordered_fault(newest_imu < 0 ? "no IMU during stereo startup"
                                                 : "stereo queue full; worker overloaded");
         if (profile_enabled) {

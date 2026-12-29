@@ -62,7 +62,8 @@ Eigen::Vector4d FusionEngine::travel_quaternion() const {
     return (yaw * attitude).coeffs();
 }
 
-void FusionEngine::update_local_pose(const ImageBatch& message, const PreparedStereoFrame& prepared) {
+void FusionEngine::update_local_pose(const ImageBatch& message, const PreparedStereoFrame& prepared,
+                                     size_t pending_pairs) {
     if ((!initialized() && !stationary_update_accepted()) || !pose_valid() ||
         state->_timestamp != message.timestamp || message.sensor_ids.size() != 2 ||
         message.sensor_ids[0] != 0 || message.sensor_ids[1] != 1 || message.images.size() != 2 ||
@@ -84,6 +85,7 @@ void FusionEngine::update_local_pose(const ImageBatch& message, const PreparedSt
         sample.R_wi = R_wi;
         sample.robust = params.stereo_travel_robust;
         sample.turn_recovery = params.stereo_turn_recovery;
+        sample.defer_revisit = pending_pairs > 0;
         sample.adaptive = params.stereo_adaptive_motion;
         sample.propagated_speed = propagated_speed;
         sample.support = stationary.support;

@@ -232,6 +232,10 @@ int main() {
     result = step(left, &undo, .035);
     check(!result.turn_confirmed && result.turn_inliers >= 16, "expected a single unconfirmed return");
     check(result.turn_yaw == 0 && norm(result.turn_shift) < 1e-10, "corrected an unconfirmed return");
+    sample.defer_revisit = true;
+    result = step(left, &I, .035);
+    check(!result.turn_confirmed && !result.turn_inliers, "ran an optional search under load");
+    sample.defer_revisit = false;
     result = step(left, &I, .035);
     check(result.turn_confirmed && result.turn_yaw < 0 && result.turn_shift[0] < 0,
           "wrong sign on confirmed revisit");

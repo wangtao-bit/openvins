@@ -100,9 +100,7 @@ void RosBridge::ordered_loop() {
             max_backlog_ms = std::max(max_backlog_ms, 1000 * backlog);
             const auto queue_depth = camera_queue.size();
             pending_pairs = queue_depth - 1;
-            // Measurement-time span can grow during burst delivery even when the oldest
-            // frame has spent little wall time in the queue. Consume every admitted
-            // stereo pair in FIFO order; the bounded admission fault exposes overload.
+            // Process retained stereo pairs in timestamp order.
             if (profile_enabled) {
                 row = pending_profile.front();
                 pending_profile.pop_front();
@@ -199,9 +197,21 @@ void RosBridge::ordered_loop() {
         // ready, publish only states actually propagated to this camera stamp.
         ordered_pose_started =
             ordered_pose_started || _app->initialized() || _app->stationary_update_accepted();
+        bool live;
+        size_t overload_skips;
+        {
+            std::lock_guard<std::mutex> lock(camera_queue_mtx);
+            if (ordered_stop) {
+                Perf::current() = nullptr;
+                return;
+            }
+            live = backlog_policy.completed(ordered_pose_started && _app->pose_valid(),
+                                            cam.timestamp, newest_cam);
+            overload_skips = backlog_policy.skips();
+        }
         if (ordered_pose_started)
-            publish_state(cam.timestamp, previous_end);
-        if (preview_requested.load(std::memory_order_relaxed)) {
+            publish_state(cam.timestamp, previous_end, live);
+        if (live && preview_requested.load(std::memory_order_relaxed)) {
             std::unique_lock<std::mutex> lock(preview_mutex, std::try_to_lock);
             if (lock && preview_requested.exchange(false)) {
                 preview_frame = std::make_unique<TrackPreview>(

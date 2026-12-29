@@ -40,6 +40,7 @@
 #include "xingji/diagnostics/frame_performance.hpp"
 #include "xingji/diagnostics/filter_trace.hpp"
 #include "xingji/motion/odometry.hpp"
+#include "xingji/ros2/stereo_backlog.hpp"
 #include <deque>
 #include <array>
 #include <condition_variable>
@@ -91,7 +92,7 @@ public:
 protected:
     void process_inertial(const xingji::sensing::InertialSample& message);
 
-    void publish_state(double camera_time, double imu_time);
+    void publish_state(double camera_time, double imu_time, bool live = true);
 
     /// Global node handler
     std::shared_ptr<rclcpp::Node> _node;
@@ -126,6 +127,7 @@ protected:
     /// a nice feature to have for general robustness to bad camera drivers.
     std::deque<xingji::sensing::ImageBatch> camera_queue;
     std::mutex camera_queue_mtx;
+    StereoBacklog backlog_policy;
 
     // Opt-in single estimator owner. The ROS callbacks only enqueue measurements.
     // The fault recorder holds references to the estimator's already-owned mono images.
@@ -217,7 +219,7 @@ protected:
     std::deque<xingji::sensing::InertialSample> imu_queue;
     // Next exposure coverage, guarded by camera_queue_mtx after startup.
     double coverage_offset = 0, newest_imu = -1, newest_cam = -1;
-    size_t imu_count = 0, cam_count = 0, frames_done = 0, imu_fed = 0, max_depth = 0, overload_skips = 0;
+    size_t imu_count = 0, cam_count = 0, frames_done = 0, imu_fed = 0, max_depth = 0;
     double largest_imu_gap = 0, cam_tokens = 3, prev_pair_time = -1;
     size_t rate_skips = 0, skew_skips = 0;
 
