@@ -30,6 +30,7 @@
 #include <message_filters/time_synchronizer.h>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
@@ -41,6 +42,7 @@
 #include "xingji/diagnostics/filter_trace.hpp"
 #include "xingji/motion/odometry.hpp"
 #include "xingji/ros2/stereo_backlog.hpp"
+#include "xingji/ros2/start_offset.hpp"
 #include <deque>
 #include <array>
 #include <condition_variable>
@@ -162,6 +164,11 @@ protected:
         std::vector<geometry_msgs::msg::TransformStamped> transforms;
     };
     void send_output(const PoseOutput& output);
+    // Sole writer: the same output lane that publishes odomimu.
+    void publish_start_offset(const nav_msgs::msg::Odometry& odom);
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_start_offset;
+    StartOffset start_offset;
+    int64_t last_offset_ns = -1;
     std::atomic<bool> path_requested{false};
     std::thread pose_worker;
     std::mutex pose_mutex;

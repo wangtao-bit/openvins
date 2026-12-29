@@ -63,6 +63,7 @@ void RosBridge::send_output(const PoseOutput& output) {
                          << Seconds(sent.time_since_epoch()).count() << ','
                          << Seconds(path_end.time_since_epoch()).count() << '\n';
         }
+        publish_start_offset(output.odom);
     } catch (const std::exception& e) {
         ++output_errors;
         RCLCPP_WARN_THROTTLE(_node->get_logger(), *_node->get_clock(), 5000,

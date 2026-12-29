@@ -40,10 +40,11 @@ add_executable(xingji_node
   "${repo}/apps/ros2/worker_lifecycle.cpp"
   "${repo}/apps/ros2/frame_pipeline.cpp"
   "${repo}/apps/ros2/pose_output.cpp"
+  "${repo}/apps/ros2/start_offset.cpp"
   "${repo}/apps/ros2/scene_output.cpp")
 target_compile_definitions(xingji_node PRIVATE XINGJI_PX4)
 target_include_directories(xingji_node SYSTEM PRIVATE "${px4}/include")
-target_link_libraries(xingji_node PRIVATE Xingji::Engine "${px4}/lib/libpx4_msgs__rosidl_typesupport_cpp.so")
+target_link_libraries(xingji_node PRIVATE Xingji::Engine visualization_msgs__rosidl_typesupport_cpp "${px4}/lib/libpx4_msgs__rosidl_typesupport_cpp.so")
 set_target_properties(xingji_node PROPERTIES
   BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN/../lib")
 

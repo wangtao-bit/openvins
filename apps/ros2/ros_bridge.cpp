@@ -54,6 +54,7 @@ RosBridge::RosBridge(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<FusionE
 
     pub_odomimu = node->create_publisher<nav_msgs::msg::Odometry>("odomimu", 2);
     pub_pathimu = node->create_publisher<nav_msgs::msg::Path>("pathimu", 2);
+    pub_start_offset = node->create_publisher<visualization_msgs::msg::MarkerArray>("start_offset", 1);
     node->get_parameter_or("publish_global_to_imu_tf", publish_global2imu_tf, true);
     node->get_parameter_or("publish_calibration_tf", publish_calibration_tf, true);
     if (publish_global2imu_tf || publish_calibration_tf)
