@@ -161,6 +161,7 @@ protected:
   // Our publishers
   image_transport::Publisher it_pub_tracks, it_pub_loop_img_depth, it_pub_loop_img_depth_color;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pub_poseimu;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_local_pose, pub_travel_pose;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_odomimu;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_pathimu;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_points_msckf, pub_points_slam, pub_points_aruco, pub_points_sim;
@@ -240,6 +241,7 @@ protected:
   std::atomic<unsigned> output_interest{0};
   struct PoseOutput {
     geometry_msgs::msg::PoseWithCovarianceStamped pose;
+    std::unique_ptr<geometry_msgs::msg::PoseStamped> local_pose, travel_pose;
     nav_msgs::msg::Path path;
     std::unique_ptr<nav_msgs::msg::Odometry> odom;
     std::vector<geometry_msgs::msg::TransformStamped> transforms;

@@ -214,7 +214,38 @@ static void test_rotation_recovery(int steps, int support, double lag, bool turn
   }
 }
 
+static void test_slow_recovery() {
+  StereoMotionRecovery r;
+  auto m = scene(Vector3d(0.04, -0.03, 0.01));
+  m.disagreement = Vector3d(1.8, 0.0, 0.0);
+  double stamp = 1.;
+  auto step = [&](int support = 0, int tried = 6, int rejected = 1, double sigma = .05) {
+    stamp += .033;
+    check(r.consider(stamp, m, sigma, tried, rejected, support).isZero(), "ordinary recovery fired");
+    return r.confirm_slow(stamp, m, sigma, tried, rejected, support);
+  };
+  for (int i = 0; i < 4; ++i) check(!step(), "premature low-speed recovery");
+  check(!step(1) && step(), "must wait for an unsupported frame");
+  for (int i = 0; i < 8; ++i) check(!step() && !r.slow_count(), "slow cooldown");
+  stamp += .4;
+  check(!step() && !step() && !step(), "startup");
+  stamp += .06;
+  check(!step() && r.slow_count() == 1, "did not clear after frame gap");
+  m.disagreement *= -1;
+  check(!step() && r.slow_count() == 1, "direction reversal");
+  check(!step(2) && !r.slow_count(), "accepted with multiple inliers");
+  check(!step(0, 5) && !step(0, 7, 0) && !step(0, 8, 1, .6) && !r.slow_count(), "invalid evidence");
+  m.velocity.x() = .3;
+  check(!step() && !r.slow_count(), "accepted moving scene");
+  m.velocity.setZero();
+  m.cells = 3;
+  check(!step() && !r.slow_count(), "poor coverage");
+  m.cells = 8;
+  check(!step() && !r.confirm_slow(NAN, m, .05, 6, 1, 0) && !r.slow_count(), "invalid timestamp");
+}
+
 int main() {
+  test_slow_recovery();
   test_geometry();
   test_trigger();
   test_uncertainty();

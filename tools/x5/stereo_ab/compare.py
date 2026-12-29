@@ -6,8 +6,8 @@ from collections import deque
 from pathlib import Path
 from statistics import median
 
-REGULARIZED = ('E1G', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20')
-MOTION = ('E7', 'E8', 'E9', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20')
+REGULARIZED = ('E1G', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24')
+MOTION = ('E7', 'E8', 'E9', 'E10', 'E11', 'E12', 'E13', 'E14', 'E15', 'E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24')
 EARLY = ('E5', 'E6', *MOTION)
 
 
@@ -61,7 +61,7 @@ def check_regularization(run, group, frames, first_stamp):
             not all(math.isfinite(x) and x >= 0 for x in (sigma, proposed, used))):
         raise ValueError(f'{run}: invalid bias diagnostic')
     applied = int(r['applied'])
-    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group in ("E15", "E18", "E19", "E20") else 0.6) and used < proposed):
+    if applied and not (int(r['dynamic']) and int(r['inliers']) <= 2 and sigma > 0.4 and proposed > (0.4 if group in ("E15", "E18", "E19", "E20", "E21", "E22", "E23", "E24") else 0.6) and used < proposed):
         raise ValueError(f'{run}: unsupported bias regularization')
     if not applied and used != proposed:
         raise ValueError(f'{run}: changed bias step without regularization')
@@ -69,17 +69,105 @@ def check_regularization(run, group, frames, first_stamp):
     return at_init and applied
 
 
+def check_local(run, frames, trace):
+    poses = iter(read(run / 'local.csv'))
+    previous = None
+    for f, d in zip(frames, trace):
+        f['local_used'] = 0
+        if not int(d['pose_valid']):
+            previous = None
+            continue
+        local = next(poses, None)
+        if not local or any(local[k] != d[k] for k in ('frame', 'pose_stamp_ns', 'cam_s')):
+            raise ValueError(f'{run}: missing or stale local position at frame {d["frame"]}')
+        if any(local['q'+k] != d['end_q'+k] for k in 'xyzw'):
+            raise ValueError(f'{run}: local attitude differs from EKF')
+        pos = tuple(float(local[k]) for k in 'xyz')
+        raw = tuple(float(d['end_p'+k+'_m']) for k in 'xyz')
+        used, age, ms = int(local['used']), float(local['age']), float(local['ms'])
+        if (used not in (0, 1) or not all(map(math.isfinite, (*pos, *raw, age, ms))) or ms < 0 or age < 0):
+            raise ValueError(f'{run}: invalid local output')
+        stamp = float(local['cam_s'])
+        if used:
+            if not (0 < age <= .5 and int(local['n']) >= 16 and not int(f['blackout'])):
+                raise ValueError(f'{run}: invalid local match')
+            if previous and (not 0 < stamp - previous[0] <= .075 or
+                             math.dist(previous[1], pos) > 1.5 * (stamp - previous[0]) + .015 + 1e-7):
+                raise ValueError(f'{run}: unsupported local step')
+        elif previous and not int(d['stationary_reset']):
+            expected = tuple(p + r - old for p, r, old in zip(previous[1], raw, previous[2]))
+            if math.dist(expected, pos) > 1e-7:
+                raise ValueError(f'{run}: offset changed without a stereo match')
+        previous = stamp, pos, raw
+        f['local_used'] = used
+        f['local_z'] = local['z']
+    if next(poses, None) is not None:
+        raise ValueError(f'{run}: extra local positions')
+
+
+def check_travel(run, frames, trace, robust=False):
+    """Check the camera-rate output separately from the filter and the brake channel."""
+    stream = iter(read(run / 'travel.csv'))
+    last_stereo = -math.inf
+    previous_bias = None
+    for f, d in zip(frames, trace):
+        if not int(d['pose_valid']) or int(d['stationary_reset']):
+            last_stereo = -math.inf
+            previous_bias = None
+        if not int(d['pose_valid']):
+            continue
+        r = next(stream, None)
+        if not r or any(r[k] != d[k] for k in ('frame', 'pose_stamp_ns', 'cam_s')):
+            raise ValueError(f'{run}: missing or mistimed travel output')
+        source, n = int(r['source']), int(r['inliers'])
+        angle, stamp = float(r['yaw_rad']), float(r['cam_s'])
+        if not (source in range(4 if robust else 3) and (n >= 12 if source == 1 else n == 0)
+                and all(math.isfinite(float(r[k])) for k in ('x', 'y', 'z', 'ms', 'yaw_rad'))
+                and float(r['ms']) >= 0 and abs(angle) <= .26 and r['z'] == f['local_z']
+                and (not source or not f['local_used']) and (source != 1 or not int(f['blackout']))):
+            raise ValueError(f'{run}: invalid travel state or evidence at {stamp}')
+        if robust:
+            tracks, count, cells = (int(r[k]) for k in ('flow_tracks', 'flow_inliers', 'flow_cells'))
+            bias = tuple(float(r['bg'+k]) for k in 'xyz')
+            learning = int(r['updating_bias'])
+            speed = math.hypot(*(float(d['end_v'+k+'_mps']) for k in 'xyz'))
+            correction = float(r['transverse_mps'])
+            if not (0 <= cells <= min(12, count) and count <= tracks <= 240 and 0 <= correction <= 4.00000001
+                    and math.hypot(*bias) <= .006000001 and learning in (0, 1)
+                    and (speed < .25 if learning else previous_bias is None or previous_bias == bias)
+                    and (count >= 12 and cells >= 4 and speed >= 8 if source == 3 else correction == 0)):
+                raise ValueError(f'{run}: inconsistent bearing or gyro bias at {stamp}')
+            previous_bias = bias
+        if source == 1:
+            last_stereo = stamp
+        if source == 2 and not 0 < stamp - last_stereo < .5:
+            raise ValueError(f'{run}: stale stereo correction at {stamp}')
+        x, y, z, w = [float(d['end_q'+k]) for k in 'xyzw']
+        c, s = math.cos(angle*.5), math.sin(angle*.5)
+        rotated = (c*x-s*y, s*x+c*y, c*z+s*w, c*w-s*z)
+        if not math.dist(rotated, [float(r['q'+k]) for k in 'xyzw']) < 1e-7:
+            raise ValueError(f'{run}: inconsistent travel orientation at {stamp}')
+        f['travel_source'] = source
+    if next(stream, None) is not None:
+        raise ValueError(f'{run}: extra travel poses')
+
+
 def check_backend(run, group, frames):
     trace = read(run / 'drift.csv')
     if len(trace) != len(frames):
         raise ValueError(f'{run}: incomplete backend trace')
+    if group in ('E22', 'E23', 'E24'):
+        check_local(run, frames, trace)
+    if group in ('E23', 'E24'):
+        check_travel(run, frames, trace, group == 'E24')
     last_recovery = -math.inf
     recent = deque(maxlen=3)
+    slow = deque(maxlen=5)
     for f, d in zip(frames, trace):
         at = f'{run}: {f["update_ns"]}'
         if abs(float(d['cam_s']) - int(f['update_ns']) * 1e-9) > 1e-6:
             raise ValueError(f'{at}: backend timestamp mismatch')
-        if group in ('E18', 'E19', 'E20'):
+        if group in ('E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24'):
             if (int(d['pose_valid']) == 0) != (int(d['pose_stamp_ns']) < 0):
                 raise ValueError(f'{at}: suspended pose and output stamp disagree')
             if int(d['stationary_reset']) and (not int(d['pose_valid']) or float(d['still_s']) < .8):
@@ -129,7 +217,34 @@ def check_backend(run, group, frames):
                     raise ValueError(f'{at}: unsupported velocity uncertainty update')
                 last_recovery = stamp
                 recent.clear()
-            f.update(early_gate_rejected=rejected, recovery=int(sigma > 0))
+            slow_sigma = 0
+            if group in ('E21', 'E22', 'E23', 'E24'):
+                slow_sigma = float(f['slow_sigma_mps'])
+                speed = float(f['slow_speed_mps'])
+                disagreement = float(f['slow_difference_mps'])
+                count = int(f['slow_frames'])
+                if slow and not 0 < stamp - slow[-1] <= .05:
+                    slow.clear()
+                if count:
+                    if not (1 <= count <= 5 and not int(f['blackout']) and support <= 1 and tried >= 6 and
+                            1 <= rejected <= 2 and 0 <= speed < .20 and uncertainty >= 0 and
+                            max(.60, 4 * uncertainty) < disagreement < 4 and d['route'] == '视觉分支'):
+                        raise ValueError(f'{at}: invalid low-speed recovery evidence')
+                    if count == 1:
+                        slow.clear()
+                    slow.append(stamp)
+                    if count != len(slow):
+                        raise ValueError(f'{at}: nonconsecutive low-speed evidence')
+                else:
+                    slow.clear()
+                if slow_sigma:
+                    if (count != 5 or sigma or support or slow[0] - last_recovery < .33 - 1e-6 or
+                            not math.isfinite(slow_sigma) or abs(slow_sigma - min(.6, disagreement / 2)) > 1e-6):
+                        raise ValueError(f'{at}: unsupported low-speed recovery')
+                    last_recovery = stamp
+                    recent.clear()
+                    slow.clear()
+            f.update(early_gate_rejected=rejected, recovery=int(sigma > 0 or slow_sigma > 0))
         f['no_correction'] = False
         if d['route'] == '视觉分支':
             def delta(prefix, suffix):
@@ -166,7 +281,7 @@ def checked_runs(root, groups):
         stamps = [(f['update_ns'], f['right_ns'], f['imu_count'], f.get('blackout', '0')) for f in frames]
         if not init or not stamps or not matches:
             raise ValueError(f'{run}: incomplete replay')
-        if group == 'E20' and any(not 0 <= float(f['raw_weight']) <= 1 for f in frames):
+        if group in ('E20', 'E21', 'E22', 'E23', 'E24') and any(not 0 <= float(f['raw_weight']) <= 1 for f in frames):
             raise ValueError(f'{run}: invalid stereo raw weight')
         check_startup(run, group, frames)
         first_stamp = init.splitlines()[0].split()[1].decode()
@@ -174,7 +289,7 @@ def checked_runs(root, groups):
         prior = (run / 'pre_update.txt').read_bytes() if need_prior else init
         if not prior or prior.splitlines()[0] != init.splitlines()[0]:
             raise ValueError(f'{run}: missing or misaligned pre-update snapshot')
-        treatment = (changed, bool(changed and group in ('E13', 'E14', 'E15', 'E18', 'E19', 'E20')))
+        treatment = (changed, bool(changed and group in ('E13', 'E14', 'E15', 'E18', 'E19', 'E20', 'E21', 'E22', 'E23', 'E24')))
         if post.setdefault(treatment, init) != init:
             raise ValueError(f'{run}: inconsistent state after identical first-update treatment')
         if reference is None:
@@ -256,6 +371,10 @@ def stats(name, group, sequences, matches):
                 early_used=int(total('early_used')) if 'early_used' in frames[0] else '',
                 early_gate_rejected=int(total('early_gate_rejected')) if 'early_gate_rejected' in frames[0] else '',
                 motion_recoveries=int(total('recovery')) if 'recovery' in frames[0] else '',
+                travel_stereo=sum(f.get('travel_source') == 1 for f in frames),
+                travel_bearing=sum(f.get('travel_source') == 3 for f in frames),
+                travel_bridge=sum(f.get('travel_source') == 2 for f in frames),
+                local_matches=sum(f.get('local_used', 0) for f in frames),
                 raw_blend_frames=sum(float(f.get('raw_weight', 0)) > 0 for f in frames),
                 startup_applied=sum(seq[0].get('startup_applied', 0) for seq in sequences),
                 temporal_msckf=int(total('temporal_msckf')) if 'temporal_msckf' in frames[0] else '',

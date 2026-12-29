@@ -26,15 +26,18 @@ struct Point {
   Vector3d b = Vector3d::Zero();
 };
 
-bool triangulate(const Rig &rig, const Vector2d uv[2], Vector3d &x) {
+bool triangulate(const Rig &rig, const Vector2d uv[2], Vector3d &x, bool extended) {
   const Vector3d a = rig[0].R.transpose() * uv[0].homogeneous().normalized();
   const Vector3d b = rig[1].R.transpose() * uv[1].homogeneous().normalized();
   const Vector3d baseline = rig[1].center - rig[0].center;
   const double cos = a.dot(b), sin2 = 1 - cos * cos;
-  if (!(sin2 > 1e-4)) return false;
+  // For low-speed checks only, admit more distant structure. Both views
+  // must still pass the same forward and reverse reprojection checks.
+  if (!(sin2 > (extended ? 2.5e-5 : 1e-4))) return false;
+  const double max_range = extended ? 15. : 10.;
   const double l = (a - cos * b).dot(baseline) / sin2;
   const double r = (cos * a - b).dot(baseline) / sin2;
-  if (!(l > 0.1 && r > 0.1 && l < 10 && r < 10)) return false;
+  if (!(l > 0.1 && r > 0.1 && l < max_range && r < max_range)) return false;
   x = 0.5 * (rig[0].center + l * a + rig[1].center + r * b);
   return x.allFinite();
 }
@@ -55,7 +58,7 @@ bool agrees(const Point &p, const Rig rig[2], const Vector3d &dp) {
 } // namespace
 
 StereoMotion StereoMotion::estimate(const State &s, const std::vector<std::shared_ptr<ov_core::Feature>> &live,
-                                    size_t left, size_t right) {
+                                    size_t left, size_t right, bool extended_range) {
   StereoMotion result;
   if (s._clones_IMU.size() < 2 || left == right) return result;
   const auto now = s._clones_IMU.rbegin(), prev = std::next(now);
@@ -84,7 +87,8 @@ StereoMotion StereoMotion::estimate(const State &s, const std::vector<std::share
       const auto &norm = f->uvs_norm.at(ids[e]);
       for (int t = 0; t < 2; ++t) p.uv[t][e] = norm[norm.size()-2+t].cast<double>();
     }
-    if (!triangulate(rig[0], p.uv[0], p.x[0]) || !triangulate(rig[1], p.uv[1], p.x[1])) continue;
+    if (!triangulate(rig[0], p.uv[0], p.x[0], extended_range) || !triangulate(rig[1], p.uv[1], p.x[1], extended_range))
+      continue;
     const auto &uv = f->uvs.at(left).back();
     if (!(uv.x() >= 0 && uv.x() < cam->w() && uv.y() >= 0 && uv.y() < cam->h())) continue;
     p.cell = int(4 * uv.x() / cam->w()) + 4 * int(3 * uv.y() / cam->h());
@@ -180,5 +184,27 @@ Eigen::Vector3d StereoMotionRecovery::consider(double stamp, const StereoMotion 
   if (support_sum >= 9 || rejected_frames < 2) return Eigen::Vector3d::Zero();
   cooldown_until = stamp + 0.33;
   return std::min(0.6, m.disagreement.norm() * 0.5) * m.disagreement.normalized();
+}
+
+bool StereoMotionRecovery::confirm_slow(double stamp, const StereoMotion &m, double sigma, int tried, int rejected, int support) {
+  // At a stop most short tracks can fail triangulation before reaching the
+  // chi-square gate. Require persistent, spatially distributed stereo evidence
+  // and a consistent signed velocity residual, not just weak visual support.
+  if (!std::isfinite(stamp) || stamp < cooldown_until || support < 0 || support > 1 || tried < 6 ||
+      rejected < 1 || rejected > 2 || !m.inconsistent(sigma) || m.velocity.norm() >= .20 || m.disagreement.norm() <= .60) {
+    slow_frames = 0;
+    return false;
+  }
+  if (slow_frames == 0 || stamp <= last_slow || stamp - last_slow > .05 ||
+      (m.disagreement - slow_reference).norm() > .25 * slow_reference.norm()) {
+    slow_frames = 0;
+    slow_reference = m.disagreement;
+  }
+  last_slow = stamp;
+  slow_frames = std::min(5, slow_frames + 1);
+  if (slow_frames < 5 || support != 0) return false;
+  consecutive = slow_frames = 0;
+  cooldown_until = stamp + .33;
+  return true;
 }
 } // namespace ov_msckf

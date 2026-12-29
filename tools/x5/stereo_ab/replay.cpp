@@ -166,7 +166,11 @@ int main(int argc, char **argv) try {
     else if (option == "--initial-state" && i + 1 < argc) initial_state = argv[++i];
     else throw std::runtime_error("Unknown option: " + option);
   }
-  const bool e20 = argc >= 4 && std::string(argv[3]) == "E20";
+  const bool e24 = argc >= 4 && std::string(argv[3]) == "E24";
+  const bool e23 = e24 || (argc >= 4 && std::string(argv[3]) == "E23");
+  const bool e22 = e23 || (argc >= 4 && std::string(argv[3]) == "E22");
+  const bool e21 = e22 || (argc >= 4 && std::string(argv[3]) == "E21");
+  const bool e20 = e21 || (argc >= 4 && std::string(argv[3]) == "E20");
   const bool e19 = e20 || (argc >= 4 && std::string(argv[3]) == "E19");
   const bool stationary = e19 || (argc >= 4 && std::string(argv[3]) == "E18");
   const std::string group = stationary ? "E15" : (argc >= 4 ? argv[3] : "");
@@ -177,7 +181,7 @@ int main(int argc, char **argv) try {
   const bool basic = group == "E1" || group == "E1G";
   const bool recovery = basic || group == "E2" || group == "E3" || group == "E4" || early;
   if (argc < 5 || (!recovery && (group.size() != 1 || std::string("ABCD").find(group[0]) == std::string::npos)))
-    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15|E18|E19|E20 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
+    throw std::runtime_error("Usage: stereo_ab estimator_config.yaml dataset A|B|C|D|E1|E1G|E2|E3|E4|E5|E6|E7|E8|E9|E10|E11|E12|E13|E14|E15|E18|E19|E20|E21|E22|E23|E24 output_dir [--rotate180] [--right-blackout] [--initial-state file | --start-frame index] [--map-relocalization]");
   const fs::path root(argv[2]), out(argv[4]);
   auto yaml = std::make_shared<ov_core::YamlParser>(argv[1]);
   ov_core::Printer::setPrintLevel("WARNING");
@@ -195,6 +199,10 @@ int main(int argc, char **argv) try {
   op.stereo_recovery = recovery;
   op.stereo_early_update = early;
   op.stereo_motion_recovery = motion;
+  op.stereo_slow_recovery = e21;
+  op.stereo_local_pose = e22;
+  op.stereo_travel_pose = e23;
+  op.stereo_travel_robust = e24;
   op.rapid_rotation_noise = rapid;
   op.stereo_rotation_patch = group == "E12" || group == "E13" || group == "E14" || group == "E15";
   op.startup_bias_sigma = (group == "E13" || group == "E14" || group == "E15") ? 0.04 : 0.10;
@@ -227,6 +235,28 @@ int main(int argc, char **argv) try {
   } else if (fs::exists(out / "bias.csv")) {
     throw std::runtime_error("Use a fresh output directory to avoid stale bias results");
   }
+  std::ofstream travel, travel_tum;
+  if (e23) {
+    travel.open(out / "travel.csv");
+    travel_tum.open(out / "travel.tum");
+    if (!travel || !travel_tum) throw std::runtime_error("Cannot open travel outputs");
+    travel << "frame,cam_s,pose_stamp_ns,x,y,z,qx,qy,qz,qw,source,inliers,yaw_rad,ms";
+    if (e24) travel << ",flow_tracks,flow_inliers,flow_cells,transverse_mps,bgx,bgy,bgz,updating_bias";
+    travel << '\n' << std::setprecision(17);
+    travel_tum << std::setprecision(17);
+  } else if (fs::exists(out / "travel.csv") || fs::exists(out / "travel.tum")) {
+    throw std::runtime_error("Use a fresh output directory to avoid stale travel poses");
+  }
+  std::ofstream local, local_tum;
+  if (e22) {
+    local.open(out / "local.csv");
+    local_tum.open(out / "local.tum");
+    if (!local || !local_tum) throw std::runtime_error("Cannot open local pose output");
+    local << "frame,cam_s,pose_stamp_ns,x,y,z,qx,qy,qz,qw,age,n,used,ms\n" << std::setprecision(17);
+    local_tum << std::setprecision(17);
+  } else if (fs::exists(out / "local.csv") || fs::exists(out / "local.tum")) {
+    throw std::runtime_error("Use a fresh output directory to avoid stale local poses");
+  }
   std::optional<stereo_ab::MapRelocalizer> map;
   std::ofstream map_csv, map_tum;
   if (map_enabled) {
@@ -246,7 +276,9 @@ int main(int argc, char **argv) try {
   drift << std::setprecision(17);
   stereo_ab::matches.open(out / "matches.csv");
   stereo_ab::matches << "update_ns,epi_px,fb_px,keep,reproj_px\n" << std::setprecision(17);
-  frames << "update_ns,right_ns,imu_count,observed,over2,undefined,tri_ok,tri_fail,sse,obs,inliers,x,y,z,tracked_rejected,attempted,recovered,recovery_ms,slam_used,added,route,blackout,msckf_candidates,msckf_limit,select_ms,msckf_ms,camera_ms,klt_ms,raw_weight\n" << std::setprecision(17);
+  frames << "update_ns,right_ns,imu_count,observed,over2,undefined,tri_ok,tri_fail,sse,obs,inliers,x,y,z,tracked_rejected,attempted,recovered,recovery_ms,slam_used,added,route,blackout,msckf_candidates,msckf_limit,select_ms,msckf_ms,camera_ms,klt_ms,raw_weight";
+  if (e21) frames << ",slow_frames,slow_speed_mps,slow_difference_mps,slow_sigma_mps";
+  frames << '\n' << std::setprecision(17);
   size_t j = 0, measured = 0, begin = start_frame.value_or(0);
   if (!initial_state.empty()) {
     std::ifstream input(initial_state);
@@ -335,6 +367,40 @@ int main(int argc, char **argv) try {
     trace.capture(ov_msckf::DriftTrace::End, st);
     const auto pose_ns = sys.pose_valid() && st->_timestamp == d.timestamp ? std::llround(end * 1e9) : -1;
     trace.write(drift, k, d.timestamp, pose_ns);
+    if (e23 && pose_ns >= 0) {
+      const auto &u = sys.travel_pose();
+      const auto q = sys.travel_quaternion();
+      if (u.stamp != d.timestamp || !cv::checkRange(u.position) || !q.allFinite())
+        throw std::runtime_error("Invalid travel estimate");
+      travel << k << ',' << u.stamp << ',' << pose_ns;
+      travel_tum << pose_ns / 1000000000 << '.' << std::setfill('0') << std::setw(9) << pose_ns % 1000000000;
+      for (double x : u.position.val) { travel << ',' << x; travel_tum << ' ' << x; }
+      for (int i=0;i<4;++i) { travel << ',' << q[i]; travel_tum << ' ' << q[i]; }
+      travel << ',' << u.source << ',' << u.inliers << ',' << u.yaw << ',' << u.elapsed_ms;
+      if (e24) {
+        travel << ',' << u.flow_tracks << ',' << u.flow_inliers << ',' << u.flow_cells << ',' << u.transverse_mps;
+        for (double x : u.heading_bias.val) travel << ',' << x;
+        travel << ',' << u.updating_bias;
+      }
+      travel << '\n';
+      travel_tum << '\n';
+    }
+    if (e22 && pose_ns >= 0) {
+      const auto &u = sys.local_pose();
+      if (u.stamp != d.timestamp || !cv::checkRange(u.position)) throw std::runtime_error("Missing or stale local pose");
+      local << k << ',' << u.stamp << ',' << pose_ns;
+      local_tum << pose_ns / 1000000000 << '.' << std::setfill('0') << std::setw(9) << pose_ns % 1000000000;
+      for (double value : u.position.val) {
+        local << ',' << value;
+        local_tum << ' ' << value;
+      }
+      for (double value : trace.q) {
+        local << ',' << value;
+        local_tum << ' ' << value;
+      }
+      local << ',' << u.anchor_age << ',' << u.inliers << ',' << u.matched << ',' << u.elapsed_ms << '\n';
+      local_tum << '\n';
+    }
     frames << l[k] << ',' << r[k] << ',' << j << ',' << perf.stereo_observed_pairs << ',' << perf.stereo_epipolar_over2px
            << ',' << perf.stereo_epipolar_undefined << ',' << trace.triangulated << ',' << perf.msckf_triangulation_reject
            << ',' << trace.reproj_sum_sq << ',' << trace.reproj_observations << ',' << perf.msckf_inliers
@@ -342,7 +408,9 @@ int main(int argc, char **argv) try {
            << ',' << perf.stereo_recovery_attempted << ',' << perf.stereo_recovered << ',' << perf.stereo_recovery_ms
            << ',' << trace.slam_used << ',' << trace.new_used << ',' << trace.route << ',' << drop_right
            << ',' << perf.msckf_candidates << ',' << s.max_msckf_in_update << ',' << perf.feature_select_ms << ',' << perf.msckf_total_ms
-           << ',' << camera_ms << ',' << perf.klt_wall_ms << ',' << prepared.raw_weight << '\n';
+           << ',' << camera_ms << ',' << perf.klt_wall_ms << ',' << prepared.raw_weight;
+    if (e21) frames << ',' << trace.slow_frames << ',' << trace.slow_speed << ',' << trace.slow_difference << ',' << trace.slow_sigma;
+    frames << '\n';
     if (map && pose_ns >= 0) {
       const auto start = cv::getTickCount();
       stereo_ab::MapPose pose{d.timestamp};
@@ -362,6 +430,8 @@ int main(int argc, char **argv) try {
     }
     ++measured;
   }
+  if (e23 && (!travel.flush() || !travel_tum.flush())) throw std::runtime_error("Travel pose output failed");
+  if (e22 && (!local.flush() || !local_tum.flush())) throw std::runtime_error("Local pose output failed");
   if (map && (!map_csv.flush() || !map_tum.flush())) throw std::runtime_error("Map output failed");
   if (!pre.flush() || pre.tellp() <= 0 || (op.startup_bias_regularization && !bias.flush()))
     throw std::runtime_error("Missing startup snapshot or bias report");

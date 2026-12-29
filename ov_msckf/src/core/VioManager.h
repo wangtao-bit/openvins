@@ -33,6 +33,7 @@
 
 #include "VioManagerOptions.h"
 #include "StereoMotion.h"
+#include "StereoLocalPose.h"
 #include "track/StereoEqualization.h"
 #include "StereoRotationCheck.h"
 #include "StationaryRecovery.h"
@@ -95,7 +96,15 @@ public:
   void feed_measurement_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame *prepared = nullptr,
                                size_t pending_pairs = 0) {
     track_image_and_update(message, prepared, pending_pairs);
+    if (params.stereo_local_pose && prepared) update_local_pose(message, *prepared);
   }
+
+  /// Read by the ordered estimator thread before handing off the immutable pose snapshot.
+  const StereoLocalPose::Output &local_pose() const {
+    return local_tracker.output();
+  }
+  const StereoTravelPose::Output &travel_pose() const { return travel_tracker.output(); }
+  Eigen::Vector4d travel_quaternion() const;
   void prepare_ordered_camera(const ov_core::CameraData &message, ov_core::PreparedKltFrame &out);
 
   /**
@@ -275,6 +284,10 @@ protected:
   bool recovering_vision = false;
   bool need_stereo_support = false;
   StereoMotionRecovery motion_recovery;
+  void update_local_pose(const ov_core::CameraData &message, const ov_core::PreparedKltFrame &prepared);
+  StereoTravelPose travel_tracker;
+  StereoLocalPose::Rig local_rig;
+  StereoLocalPose local_tracker;
   StereoRotationCheck rotation_check;
   StationaryRecovery stationary;
   void finish_stationary_check(const ov_core::CameraData &message, bool zupt);

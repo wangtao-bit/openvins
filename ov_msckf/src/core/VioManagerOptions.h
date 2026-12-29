@@ -417,6 +417,11 @@ struct VioManagerOptions {
   bool stereo_bidirectional_recovery = false;
   bool stereo_early_update = false;
   bool stereo_motion_recovery = false;
+  bool stereo_slow_recovery = false;
+  // Additional ordered stereo position output. The estimator state is never replaced.
+  bool stereo_local_pose = false;
+  bool stereo_travel_pose = false;
+  bool stereo_travel_robust = false;
   bool rapid_rotation_noise = false;
   /// Check sustained stereo/gyro disagreement before increasing rapid-turn gyro uncertainty.
   bool stereo_rotation_check = false;
@@ -502,6 +507,9 @@ struct VioManagerOptions {
       if (stereo_early_update && !(use_stereo && use_klt && stereo_epipolar_filter))
         throw std::runtime_error("stereo_early_update requires stereo KLT with stereo_epipolar_filter");
       parser->parse_config("stereo_motion_recovery", stereo_motion_recovery, false);
+      parser->parse_config("stereo_slow_recovery", stereo_slow_recovery, false);
+      if (stereo_slow_recovery && !stereo_motion_recovery)
+        throw std::runtime_error("stereo_slow_recovery requires stereo_motion_recovery");
       parser->parse_config("rapid_rotation_noise", rapid_rotation_noise, false);
       parser->parse_config("stereo_rotation_check", stereo_rotation_check, false);
       parser->parse_config("rotation_recovery_noise", rotation_recovery_noise, false);
@@ -527,6 +535,17 @@ struct VioManagerOptions {
       parser->parse_config("use_aruco", use_aruco);
       parser->parse_config("downsize_aruco", downsize_aruco);
       parser->parse_config("downsample_cameras", downsample_cameras);
+      parser->parse_config("stereo_local_pose", stereo_local_pose, false);
+      parser->parse_config("stereo_travel_pose", stereo_travel_pose, false);
+      parser->parse_config("stereo_travel_robust", stereo_travel_robust, false);
+      if (stereo_travel_robust && !stereo_travel_pose)
+        throw std::runtime_error("stereo_travel_robust requires stereo_travel_pose");
+      if (stereo_travel_pose && !stereo_local_pose)
+        throw std::runtime_error("stereo_travel_pose requires stereo_local_pose");
+      if (stereo_local_pose && (!use_klt || !use_stereo || downsample_cameras || state_options.num_cameras != 2 ||
+                                state_options.do_calib_camera_timeoffset || state_options.do_calib_camera_pose ||
+                                state_options.do_calib_camera_intrinsics))
+        throw std::runtime_error("stereo_local_pose requires fixed-calibration, full-size stereo KLT");
       parser->parse_config("num_opencv_threads", num_opencv_threads);
       parser->parse_config("multi_threading_pubs", use_multi_threading_pubs, false);
       parser->parse_config("multi_threading_subs", use_multi_threading_subs, false);
@@ -571,6 +590,9 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - grid X by Y: %d by %d\n", grid_x, grid_y);
     PRINT_DEBUG("  - min px dist: %d\n", min_px_dist);
     PRINT_DEBUG("  - hist method: %d\n", (int)histogram_method);
+    PRINT_DEBUG("  - stereo travel robust: %d\n", (int)stereo_travel_robust);
+    PRINT_DEBUG("  - stereo travel pose: %d\n", (int)stereo_travel_pose);
+    PRINT_DEBUG("  - stereo local pose: %d\n", (int)stereo_local_pose);
     PRINT_DEBUG("  - knn ratio: %.3f\n", knn_ratio);
     PRINT_DEBUG("  - track frequency: %.1f\n", track_frequency);
     featinit_options.print(parser);

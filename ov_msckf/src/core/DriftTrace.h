@@ -46,6 +46,8 @@ struct DriftTrace {
   int early_candidates = 0, early_used = 0, temporal_msckf = 0;
   int early_gate = 0, motion_points = 0, motion_inliers = 0, motion_cells = 0;
   double early_gate_peak = 0, motion_speed = na, motion_error = na, velocity_sigma = na, motion_range = na, recovery_sigma = 0;
+  int slow_frames = 0;
+  double slow_sigma = 0, slow_speed = na, slow_difference = na;
   double peak_new_step = 0;
   int pose_valid = 1, imu_change = 0, stationary_reset = 0;
   double unsupported_s = 0, still_s = 0;

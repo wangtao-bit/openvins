@@ -22,6 +22,7 @@
 #include "utils/ConsoleLanguage.h"
 #include "utils/FramePerformance.h"
 #include "VioManager.h"
+#include <opencv2/core/eigen.hpp>
 #include "core/DriftTrace.h"
 #include "core/StereoEarlyUpdate.h"
 #include "core/StereoMotion.h"
@@ -118,6 +119,26 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
   //===================================================================================
   //===================================================================================
   //===================================================================================
+
+  // The local tracker works in camera 0 coordinates, with a fixed radtan rig.
+  if (params.stereo_local_pose) {
+    if (params.use_mask) throw std::runtime_error("stereo_local_pose does not support masked cameras");
+    for (size_t i : {0, 1}) {
+      const auto &model = state->_cam_intrinsics_cameras.at(i);
+      if (!dynamic_cast<CamRadtan *>(model.get())) throw std::runtime_error("stereo_local_pose requires radtan cameras");
+      local_rig.K[i] = model->get_K();
+      local_rig.D[i] = model->get_D();
+    }
+    const auto &left = state->_calib_IMUtoCAM.at(0);
+    const auto &right = state->_calib_IMUtoCAM.at(1);
+    const Eigen::Matrix3d R = right->Rot() * left->Rot().transpose();
+    const Eigen::Vector3d baseline = right->pos() - R * left->pos();
+    if (!(baseline.norm() > 1.e-6)) throw std::runtime_error("stereo_local_pose requires a nonzero baseline");
+    cv::eigen2cv(left->Rot(), local_rig.R_ci);
+    cv::eigen2cv(left->pos(), local_rig.t_ci);
+    cv::eigen2cv(R, local_rig.R_rl);
+    cv::eigen2cv(baseline, local_rig.t_rl);
+  }
 
   // If we are recording statistics, then open our file
   if (params.record_timing_information) {
@@ -279,9 +300,47 @@ void VioManager::prepare_ordered_camera(const ov_core::CameraData &message, Prep
   std::static_pointer_cast<TrackKLT>(trackFEATS)->prepare(message, out, true, equalization);
 }
 
+Eigen::Vector4d VioManager::travel_quaternion() const {
+  const Eigen::Quaterniond yaw(Eigen::AngleAxisd(travel_pose().yaw, Eigen::Vector3d::UnitZ()));
+  const Eigen::Quaterniond attitude(state->_imu->quat());
+  return (yaw * attitude).coeffs();
+}
+
+void VioManager::update_local_pose(const CameraData &message, const PreparedKltFrame &prepared) {
+  if ((!initialized() && !stationary_update_accepted()) || !pose_valid() || state->_timestamp != message.timestamp ||
+      message.sensor_ids.size() != 2 || message.sensor_ids[0] != 0 || message.sensor_ids[1] != 1 || message.images.size() != 2 ||
+      !state->_imu->value().allFinite()) {
+    local_tracker.reset();
+    travel_tracker.reset();
+    return;
+  }
+  cv::Matx33d R_wi;
+  cv::Vec3d position;
+  cv::eigen2cv(state->_imu->Rot().transpose().eval(), R_wi);
+  cv::eigen2cv(state->_imu->pos(), position);
+  local_tracker.update(local_rig, message.timestamp, R_wi, position, state->_imu->vel().norm(), message.images[0], message.images[1]);
+  if (params.stereo_travel_pose) {
+    StereoTravelPose::Sample sample;
+    sample.R_wi = R_wi;
+    sample.robust = params.stereo_travel_robust;
+    cv::eigen2cv(state->_imu->vel(), sample.velocity);
+    cv::eigen2cv(state->_imu->bias_g(), sample.bias);
+    cv::Matx33d gyro;
+    if (prepared.rotations.size() == 2) {
+      cv::Matx33d relative;
+      cv::eigen2cv(prepared.rotations.front(), relative);
+      gyro = local_rig.R_ci.t() * relative.t() * local_rig.R_ci;
+    }
+    travel_tracker.update(local_rig, local_pose(), sample, prepared.rotations.size() == 2 ? &gyro : nullptr, message.images[0],
+                          message.images[1]);
+  }
+}
+
 void VioManager::finish_stationary_check(const CameraData &message, bool zupt) {
   const bool was_valid = stationary.valid();
   if (stationary.update(state, *trackFEATS, message, zupt, params.gravity_mag)) {
+    local_tracker.reset();
+    travel_tracker.reset();
     trackFEATS->get_feature_database()->cleanup_measurements(message.timestamp);
     good_features_MSCKF.clear();
     active_tracks_posinG.clear();
@@ -699,7 +758,7 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
   if ((int)featsup_MSCKF.size() > state->_options.max_msckf_in_update)
     featsup_MSCKF.erase(featsup_MSCKF.begin(), featsup_MSCKF.end() - state->_options.max_msckf_in_update);
   StereoEarlyUpdate early;
-  StereoMotion motion;
+  StereoMotion motion, slow_motion;
   double velocity_sigma = 0;
   const bool can_append = need_stereo_support && int(featsup_MSCKF.size()) < state->_options.max_msckf_in_update;
   if (filtered_stereo && params.stereo_early_update && (can_append || motion_recovery.pending()) && state->_clones_IMU.size() >= 2) {
@@ -711,6 +770,8 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
     if (trace) trace->early_candidates = early.size();
     if (params.stereo_motion_recovery) {
       motion = StereoMotion::estimate(*state, live, message.sensor_ids[0], message.sensor_ids[1]);
+      if (params.stereo_slow_recovery && stationary.valid() && early.size() >= 6)
+        slow_motion = StereoMotion::estimate(*state, live, message.sensor_ids[0], message.sensor_ids[1], true);
       velocity_sigma = std::sqrt(StateHelper::get_marginal_covariance(state, {state->_imu->v()}).diagonal().maxCoeff());
       if (trace) {
         trace->motion_points = motion.points;
@@ -810,16 +871,38 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message,
   updaterSLAM->delayed_init(state, feats_slam_DELAYED, recovering_vision ? params.slam_recovery_budget_m : 0);
   if (trace_delay) { trace->new_used = feats_slam_DELAYED.size(); trace->capture(DriftTrace::NewLandmarks, state); }
   if (params.stereo_motion_recovery) {
-    const auto extra = motion_recovery.consider(message.timestamp, motion, velocity_sigma, early.size(), early.rejected,
-                                                 featsup_MSCKF.size() + feats_slam_UPDATE.size() + feats_slam_DELAYED.size());
+    const int support = featsup_MSCKF.size() + feats_slam_UPDATE.size() + feats_slam_DELAYED.size();
+    Eigen::Vector3d extra = motion_recovery.consider(message.timestamp, motion, velocity_sigma, early.size(), early.rejected, support);
+    const bool correct_speed = params.stereo_slow_recovery &&
+        motion_recovery.confirm_slow(message.timestamp, slow_motion, velocity_sigma, early.size(), early.rejected, support);
+    if (correct_speed)
+      extra = std::min(.6, .5 * slow_motion.disagreement.norm()) * slow_motion.disagreement.normalized();
+    if (trace && params.stereo_slow_recovery) {
+      trace->slow_frames = correct_speed ? 5 : motion_recovery.slow_count();
+      if (slow_motion.inliers) {
+        trace->slow_speed = slow_motion.velocity.norm();
+        trace->slow_difference = slow_motion.disagreement.norm();
+      }
+    }
     if (extra.squaredNorm() > 0) {
       if (params.slam_recovery_budget_m > 0) {
         recovering_vision = true;
         supported_frames = 0;
       }
       StateHelper::add_velocity_uncertainty(state, extra);
+      if (correct_speed) {
+        // The image pair measures mean velocity over the last interval.
+        // Apply its signed residual only along the disagreement direction.
+        // The state and covariance are updated together; do not assume zero speed.
+        const Eigen::MatrixXd H = extra.normalized().transpose();
+        const Eigen::VectorXd residual = Eigen::VectorXd::Constant(1, -slow_motion.disagreement.norm());
+        const Eigen::MatrixXd R = Eigen::MatrixXd::Constant(1, 1, .20 * .20);
+        StateHelper::EKFUpdate(state, {state->_imu->v()}, H, residual, R);
+        if (trace) trace->slow_sigma = extra.norm();
+      } else if (trace) {
+        trace->recovery_sigma = extra.norm();
+      }
       propagator->invalidate_cache();
-      if (trace) trace->recovery_sigma = extra.norm();
     }
   }
   delay.stop();

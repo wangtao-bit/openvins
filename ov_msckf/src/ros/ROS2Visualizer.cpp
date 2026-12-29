@@ -75,6 +75,10 @@ ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node, std::shared_p
   // Our tracking image
   _node->get_parameter_or("ordered_stereo", ordered, false);
   if (ordered) {
+    if (_app->get_params().stereo_travel_pose)
+      pub_travel_pose = node->create_publisher<geometry_msgs::msg::PoseStamped>("pose_travel", 2);
+    if (_app->get_params().stereo_local_pose)
+      pub_local_pose = node->create_publisher<geometry_msgs::msg::PoseStamped>("pose_local", 2);
     preview_raw = node->create_publisher<sensor_msgs::msg::Image>("trackhist", 1);
     preview_jpeg = node->create_publisher<sensor_msgs::msg::CompressedImage>("trackhist/compressed", rclcpp::SensorDataQoS().keep_last(1));
   } else {
@@ -1304,6 +1308,8 @@ void ROS2Visualizer::pose_output_loop() {
       const auto path_end = Perf::Clock::now();
       if (output.odom) pub_odomimu->publish(*output.odom);
       if (!output.transforms.empty()) mTfBr->sendTransform(output.transforms);
+      if (output.local_pose) pub_local_pose->publish(*output.local_pose);
+      if (output.travel_pose) pub_travel_pose->publish(*output.travel_pose);
       if (profile_enabled) {
         using Seconds = std::chrono::duration<double>;
         pose_profile << rclcpp::Time(output.pose.header.stamp).nanoseconds() << ',' << Seconds(begin.time_since_epoch()).count()
@@ -1385,6 +1391,29 @@ void ROS2Visualizer::publish_state() {
     if (output.interest & Slam) output.slam = _app->get_features_SLAM();
     if (output.interest & Aruco) output.aruco = _app->get_features_ARUCO();
     if (output.interest & Sim) output.sim = _sim->get_map_vec();
+    // This estimate has its own translation history, not the EKF covariance or TF.
+    if (pub_local_pose && _app->local_pose().stamp == state->_timestamp) {
+      const auto &p = _app->local_pose().position;
+      output.local_pose = std::make_unique<geometry_msgs::msg::PoseStamped>(posetemp);
+      output.local_pose->header.frame_id = "vio_local";
+      output.local_pose->pose.position.x = p[0];
+      output.local_pose->pose.position.y = p[1];
+      output.local_pose->pose.position.z = p[2];
+    }
+    if (pub_travel_pose && _app->travel_pose().stamp == state->_timestamp) {
+      const auto &p = _app->travel_pose().position;
+      const auto q = _app->travel_quaternion();
+      output.travel_pose = std::make_unique<geometry_msgs::msg::PoseStamped>(posetemp);
+      output.travel_pose->header.frame_id = "vio_travel";
+      auto &pose = output.travel_pose->pose;
+      pose.position.x = p[0];
+      pose.position.y = p[1];
+      pose.position.z = p[2];
+      pose.orientation.x = q[0];
+      pose.orientation.y = q[1];
+      pose.orientation.z = q[2];
+      pose.orientation.w = q[3];
+    }
     output.pose = std::move(poseIinM);
     // No DDS send and no forward extrapolation here. In particular, fed_until
     // is an IMU timestamp, not another camera time to shift by t_ItoC.
