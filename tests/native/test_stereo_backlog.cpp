@@ -18,6 +18,22 @@ void check(bool ok, const char* reason) {
 } // namespace
 
 int main() {
+    StereoBacklog cold;
+    check(!cold.can_enqueue(24, .8, .20), "no startup reserve during IMU starvation");
+    check(cold.can_enqueue(24, .8, .01) && cold.can_enqueue(35, 1.17, .01), "cold start rejected");
+    check(!cold.can_enqueue(36, 1.2, .01) && cold.expired(1.21), "unbounded startup reserve");
+    check(!cold.completed(true, 1., 1.9), "stale first pose published");
+    check(cold.can_enqueue(25, .85, .02), "could not drain startup reserve");
+    check(cold.can_enqueue(5, .16, .01) && cold.completed(true, 2., 2.06), "failed to catch up");
+    check(!cold.can_enqueue(24, .8, .01), "tracking inherited the startup reserve");
+    cold.completed(false, 3., 3.);
+    check(!cold.can_enqueue(24, .8, .01), "suspension reopened startup reserve");
+
+    StereoBacklog paused;
+    check(paused.completed(true, 5., 5.) && !paused.completed(true, 5.1, 5.55),
+          "stale pose escaped after delayed IMU coverage");
+    check(paused.skips() == 0 && paused.completed(true, 5.5, 5.55), "recovery required dropping frames");
+
     StereoBacklog policy;
     std::deque<Exposure> frames;
     for (int i = 1; i <= 8; ++i)

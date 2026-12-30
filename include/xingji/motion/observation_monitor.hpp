@@ -2,6 +2,7 @@
 
 #include "xingji/model/samples.hpp"
 #include <array>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -13,12 +14,13 @@ class ImageTracker;
 namespace xingji::fusion {
 class FilterState;
 
-// All decisions use sensor time. Only the ordered stereo worker consumes samples.
+// Sensor time governs evidence. A live deadline only gates optional work.
 class ObservationMonitor {
 public:
     enum Change { None = 0, Timing = 1, Calibration = 2 };
     void feed(const xingji::sensing::InertialSample& sample);
-    Change begin_frame(double imu_end);
+    Change begin_frame(double imu_end, bool backlogged = false);
+    bool defer_recovery() const { return backlogged_; }
     bool update(const std::shared_ptr<FilterState>& state, xingji::sensing::ImageTracker& tracker,
                 const xingji::sensing::ImageBatch& frame, bool zupt, double gravity,
                 const Eigen::Vector3d* visual_velocity = nullptr);
@@ -28,6 +30,22 @@ public:
     bool reset_at(double stamp) const { return last_reset == stamp; }
     bool valid() const { return !suspended; }
     int support = 0;
+    using Clock = std::chrono::steady_clock;
+    void set_stereo_quality(size_t pairs, Clock::time_point frame_deadline) {
+        stereo_pairs = pairs;
+        deadline = frame_deadline;
+        budgeted = true;
+    }
+    bool needs_stereo_repair() const { return budgeted && stereo_pairs < 3 && unsupported >= .12; }
+    bool reliable() const {
+        // Only accepted temporal tracks and established map points count.
+        // With no stereo depth, require stronger temporal evidence.
+        return budgeted ? support >= (stereo_pairs >= 3 ? 3 : 6) : support > 0;
+    }
+    bool has_budget(int reserve_ms) const {
+        return deadline == Clock::time_point{} ||
+               Clock::now() + std::chrono::milliseconds(reserve_ms) < deadline;
+    }
 
 private:
     using Points = std::array<std::unordered_map<size_t, cv::Point2f>, 2>;
@@ -38,8 +56,11 @@ private:
 
     Change classify(const xingji::sensing::InertialSample& sample);
     bool quiet(double gravity);
-    bool verify_low_motion(const xingji::sensing::ImageBatch& frame, double gravity);
+    bool verify_low_motion(const xingji::sensing::ImageBatch& frame, double gravity, bool zupt);
     bool adaptive = false;
+    bool backlogged_ = false, budgeted = false;
+    size_t stereo_pairs = 0;
+    Clock::time_point deadline{};
     int evidence = 0, consistent = 0;
     struct Capture {
         double stamp;

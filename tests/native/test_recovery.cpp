@@ -228,6 +228,18 @@ int main() {
     Fixture(-8, 0).test_topoff();
     Fixture(-8, 0).test_rotation_topoff(false);
     Fixture(-8, 0).test_rotation_topoff(true);
+    for (bool busy : {false, true}) {
+        Fixture repair(-8, 0, 24);
+        repair.geom.guided_repair = true;
+        repair.geom.catch_up = busy;
+        repair.right.assign(repair.left.begin() + 12, repair.left.end());
+        repair.rid.assign(repair.lid.begin() + 12, repair.lid.end());
+        repair.left.resize(12);
+        repair.lid.resize(12);
+        auto perf = repair.step();
+        check(perf.stereo_recovery_attempted == (busy ? 4 : 10), "repair exceeded shared budget");
+        check(repair.left.size() > 12 && repair.right.size() > 12, "repair starved one direction");
+    }
     Fixture reverse(-8, 0);
     reverse.geom.guided_recovery = reverse.geom.bidirectional_recovery = true;
     reverse.right.swap(reverse.left);

@@ -22,6 +22,7 @@
  */
 
 #include "xingji/ros2/ros_bridge.hpp"
+#include "xingji/ros2/preview_image.hpp"
 #include "xingji/pipeline/fusion_engine.hpp"
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -40,8 +41,8 @@ cv::Mat render_preview(const TrackPreview& frame, std::map<size_t, FeaturePixels
         if (image.empty())
             continue;
         const double scale = std::min(1.0, 480.0 / image.cols);
-        cv::Mat small, view;
-        cv::resize(image, small, {}, scale, scale, cv::INTER_AREA);
+        const cv::Mat small = preview_image(image, scale);
+        cv::Mat view;
         cv::cvtColor(small, view, cv::COLOR_GRAY2BGR);
         const auto& points = frame.points.at(id);
         const auto& ids = frame.ids.at(id);

@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <chrono>
 #include "xingji/tracking/image_tracker.hpp"
 #include "xingji/diagnostics/tracking_stats.hpp"
 
@@ -37,6 +38,10 @@ struct PreparedStereoFrame {
         Eigen::Matrix3d::Zero(); // left-to-right stereo geometry in normalized coordinates
     bool have_stereo_geometry = false;
     bool startup_backlog = false;
+    // Only the live worker has a deadline. Offline replay uses sensor time alone.
+    std::chrono::steady_clock::time_point deadline{};
+    bool guided_repair = false, catch_up = false;
+    size_t stereo_pairs = 0;
     bool filter_stereo = false;
     bool recover_stereo = false;
     bool rotation_patch = false;

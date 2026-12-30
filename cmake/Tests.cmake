@@ -15,6 +15,7 @@ foreach(suite grid_fast rotation_patch single_track_weight gravity_projection in
               startup_bias early_update stereo_local_pose stereo_motion stereo_rotation_check stationary_recovery)
   xingji_test(${suite} ${suite})
 endforeach()
+xingji_test(flow_preparation flow_preparation)
 xingji_test(odometry odometry)
 xingji_test(start_offset start_offset)
 xingji_test(stereo_backlog stereo_backlog)

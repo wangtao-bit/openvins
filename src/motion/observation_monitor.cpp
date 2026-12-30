@@ -1,8 +1,12 @@
 #include "xingji/motion/observation_monitor.hpp"
+#include "xingji/motion/recovery_corners.hpp"
 #include "xingji/diagnostics/filter_trace.hpp"
+#include "xingji/diagnostics/frame_performance.hpp"
 #include "xingji/filter/filter_state.hpp"
 #include "xingji/filter/filter_math.hpp"
 #include "xingji/tracking/image_tracker.hpp"
+#include "xingji/tracking/gray_pyramid.hpp"
+#include "xingji/tracking/sparse_flow.hpp"
 #include "xingji/model/map_point.hpp"
 #include "xingji/math/rotation_math.hpp"
 #include <algorithm>
@@ -69,7 +73,10 @@ ObservationMonitor::Change ObservationMonitor::classify(const InertialSample& m)
     return None;
 }
 
-ObservationMonitor::Change ObservationMonitor::begin_frame(double imu_end) {
+ObservationMonitor::Change ObservationMonitor::begin_frame(double imu_end, bool backlogged) {
+    backlogged_ = backlogged;
+    budgeted = false;
+    deadline = {};
     support = 0;
     end = imu_end;
     Change change = None;
@@ -187,7 +194,7 @@ bool ObservationMonitor::observe(double stamp, ImageTracker& tracker, const Imag
 }
 
 void ObservationMonitor::check_support(double stamp, bool zupt, double speed) {
-    if (last_support < 0 || zupt || support > 0)
+    if (last_support < 0 || zupt || reliable())
         last_support = stamp;
     unsupported = stamp - last_support;
     // Leave room for the clone window and brief high-rate turns. Never resume
@@ -201,13 +208,19 @@ static bool lowMotion(const cv::Mat& ref, const cv::Mat& now) {
     if (ref.empty() || ref.size() != now.size() || ref.type() != CV_8UC1 || now.type() != CV_8UC1)
         return false;
     std::vector<Point2f> x, y, back;
-    goodFeaturesToTrack(ref, x, 140, .005, 12, noArray(), 5);
+    recovery_corners(ref, x, 140, 12);
     if (x.size() < 40)
         return false;
     std::vector<uchar> fwd, rev;
     std::vector<float> err;
-    calcOpticalFlowPyrLK(ref, now, x, y, fwd, err, Size(15, 15), 2);
-    calcOpticalFlowPyrLK(now, ref, y, back, rev, noArray(), Size(15, 15), 2);
+    // Both directions use the same two immutable intensity pyramids.
+    const Size window(15, 15);
+    const TermCriteria criteria(TermCriteria::COUNT | TermCriteria::EPS, 30, .01);
+    std::vector<Mat> a, b;
+    xingji::sensing::detail::gray_pyramid(ref, a, window, 2);
+    xingji::sensing::detail::gray_pyramid(now, b, window, 2);
+    xingji::sensing::detail::sparse_flow(a, b, x, y, fwd, err, window, 2, criteria, 0);
+    xingji::sensing::detail::sparse_flow(b, a, y, back, rev, noArray(), window, 2, criteria, 0);
     int ok = 0, small = 0;
     std::array<bool, 12> cells{};
     for (size_t i = 0; i < x.size(); ++i) {
@@ -220,7 +233,7 @@ static bool lowMotion(const cv::Mat& ref, const cv::Mat& now) {
     return ok >= 36 && ok * 10 >= 7 * int(x.size()) && small * 2 >= int(x.size()) &&
            std::count(cells.begin(), cells.end(), true) >= 6;
 }
-bool ObservationMonitor::verify_low_motion(const ImageBatch& frame, double gravity) {
+bool ObservationMonitor::verify_low_motion(const ImageBatch& frame, double gravity, bool zupt) {
     const double t = frame.timestamp;
     if (!history.empty() && (!(t > history.back().stamp) || t - history.back().stamp > .075)) {
         history.clear();
@@ -237,6 +250,11 @@ bool ObservationMonitor::verify_low_motion(const ImageBatch& frame, double gravi
     history.push_back({t, {frame.images[0].clone(), frame.images[1].clone()}});
     while (history.size() > 50)
         history.pop_front();
+    // Do not evaluate an extra velocity observation on a frame already
+    // constrained by ZUPT, or while the estimator is catching up. Keep
+    // the time baseline and always allow verified rest after suspension.
+    if (!suspended && (zupt || backlogged_ || !has_budget(12) || unsupported <= .18))
+        return false;
     if (t - history.front().stamp < .42 || window.size() < 40 || end - window.back().timestamp > .014 ||
         end - window.front().timestamp < .45)
         return false;
@@ -287,10 +305,12 @@ bool ObservationMonitor::update(const std::shared_ptr<FilterState>& state, Image
     evidence = 0;
     // A normal ZUPT can occur between two unsupported images. Keep their
     // baseline until real temporal tracks return, but never update twice.
+    auto* timing = FramePerformance::current();
+    const auto begin = timing ? FramePerformance::Clock::now() : FramePerformance::Time{};
     bool visual_rest = false;
-    if (adaptive && (suspended || (!support && ((!zupt && unsupported > .18) || !history.empty()))) &&
+    if (adaptive && (suspended || (!reliable() && ((!zupt && unsupported > .18) || !history.empty()))) &&
         state->_timestamp == stamp && imu->value().allFinite() && (speed < 1.25 || suspended)) {
-        visual_rest = verify_low_motion(frame, gravity);
+        visual_rest = verify_low_motion(frame, gravity, zupt);
     } else {
         history.clear();
     }
@@ -302,6 +322,8 @@ bool ObservationMonitor::update(const std::shared_ptr<FilterState>& state, Image
         corroborated = stamp - mid.stamp > .15 && lowMotion(mid.images[0], frame.images[0]) &&
                        lowMotion(mid.images[1], frame.images[1]);
     }
+    if (timing && !history.empty())
+        timing->spans.push_back({"recovery_rest", begin, FramePerformance::Clock::now()});
     consistent = visual_rest ? std::min(consistent + 1, 2) : 0;
     if (!visual_rest)
         verified_since = -1;
@@ -339,7 +361,7 @@ bool ObservationMonitor::update(const std::shared_ptr<FilterState>& state, Image
     // Avoid saving the result of an extended blind propagation as a new origin.
     if (!imu->value().allFinite())
         suspended = true;
-    if (!suspended && (!have_position || (still == 0 && (zupt || support > 0)))) {
+    if (!suspended && (!have_position || (still == 0 && (zupt || reliable())))) {
         anchor_position = imu->pos();
         have_position = true;
     }

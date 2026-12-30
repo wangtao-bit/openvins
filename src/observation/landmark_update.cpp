@@ -161,9 +161,6 @@ void LandmarkUpdate::delayed_init(std::shared_ptr<FilterState> state,
         // Convert our feature into our current format
         ObservationMath::LinearizedTrack feat;
         feat.featid = (*it2)->featid;
-        feat.uvs = (*it2)->uvs;
-        feat.uvs_norm = (*it2)->uvs_norm;
-        feat.timestamps = (*it2)->timestamps;
 
         // If we are using single inverse depth, then it is equivalent to using the msckf inverse depth
         auto feat_rep = ((int)feat.featid < state->_options.max_aruco_features)
@@ -192,7 +189,7 @@ void LandmarkUpdate::delayed_init(std::shared_ptr<FilterState> state,
         std::vector<std::shared_ptr<StateBlock>> Hx_order;
 
         // Get the Jacobian for this feature
-        ObservationMath::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
+        ObservationMath::get_feature_jacobian_full(state, feat, **it2, H_f, H_x, res, Hx_order);
 
         // If we are doing the single feature representation, then we need to remove the bearing portion
         // To do so, we project the bearing portion onto the state and depth Jacobians and the residual.
@@ -355,9 +352,6 @@ void LandmarkUpdate::update(std::shared_ptr<FilterState> state,
         // Convert the state landmark into our current format
         ObservationMath::LinearizedTrack feat;
         feat.featid = (*it2)->featid;
-        feat.uvs = (*it2)->uvs;
-        feat.uvs_norm = (*it2)->uvs_norm;
-        feat.timestamps = (*it2)->timestamps;
 
         // If we are using single inverse depth, then it is equivalent to using the msckf inverse depth
         feat.feat_representation = landmark->_feat_representation;
@@ -384,7 +378,7 @@ void LandmarkUpdate::update(std::shared_ptr<FilterState> state,
         std::vector<std::shared_ptr<StateBlock>> Hx_order;
 
         // Get the Jacobian for this feature
-        ObservationMath::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
+        ObservationMath::get_feature_jacobian_full(state, feat, **it2, H_f, H_x, res, Hx_order);
 
         // Place Jacobians in one big Jacobian, since the landmark is already in our state vector
         Eigen::MatrixXd H_xf = H_x;

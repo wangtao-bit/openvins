@@ -23,6 +23,7 @@ static void check_x5_defaults(const std::string& path) {
     require(cfg.stereo_slow_recovery && cfg.stereo_local_pose && cfg.stereo_travel_pose &&
                 cfg.stereo_travel_robust && cfg.stereo_turn_recovery && cfg.stereo_adaptive_motion,
             "X5 defaults must enable E21 through E26");
+    require(cfg.stereo_budgeted_recovery, "X5 defaults must enable E27");
     require(cfg.stationary_recovery && cfg.stereo_rotation_check && cfg.stereo_adaptive_equalization,
             "X5 recovery and tracking prerequisites must remain enabled");
 }
@@ -32,7 +33,7 @@ int main(int argc, char** argv) {
         check_x5_defaults(argv[1]);
         return 0;
     }
-    for (const auto* label : {"", "E", "e26", "E01", "E+1", "E16", "E17", "E27", "E1G2", "D2", "E18 "}) {
+    for (const auto* label : {"", "E", "e26", "E01", "E+1", "E16", "E17", "E28", "E1G2", "D2", "E18 "}) {
         try {
             Profile::parse(label);
         } catch (const std::invalid_argument&) {
@@ -50,13 +51,14 @@ int main(int argc, char** argv) {
     PipelineConfig cfg;
     Profile::parse("E1G").configure(cfg);
     require(cfg.startup_bias_regularization && !cfg.stereo_guided_recovery, "E1G");
-    for (int stage = 1; stage <= 26; ++stage) {
+    for (int stage = 1; stage <= 27; ++stage) {
         if (stage == 16 || stage == 17)
             continue;
         const auto label = "E" + std::to_string(stage);
         const auto profile = Profile::parse(label);
         cfg.stationary_recovery = cfg.stereo_rotation_check = cfg.stereo_adaptive_equalization = true;
         profile.configure(cfg);
+        require(cfg.stereo_budgeted_recovery == (stage == 27), label);
         require(profile.mode() == 'E' && cfg.stereo_recovery, label);
         require(cfg.stereo_guided_recovery == (stage == 2 || stage == 3 || stage == 4 || stage == 6), label);
         require(cfg.stereo_bidirectional_recovery == (stage == 3 || stage == 4 || stage == 6), label);

@@ -368,9 +368,14 @@ void RosBridge::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr ms
                 pending_profile.erase(pending_profile.begin() + i);
             backlog_policy.dropped();
         }
-        if (camera_queue.size() >= (newest_imu < 0 ? 64u : StereoBacklog::limit))
-            return ordered_fault(newest_imu < 0 ? "no IMU during stereo startup"
-                                                : "stereo queue full; worker overloaded");
+        if (newest_imu < 0) {
+            if (camera_queue.size() >= 64)
+                return ordered_fault("no IMU during stereo startup");
+        } else {
+            const double span = camera_queue.empty() ? 0. : timestamp - camera_queue.front().timestamp;
+            if (!backlog_policy.can_enqueue(camera_queue.size(), span, timestamp + coverage_offset - newest_imu))
+                return ordered_fault("stereo queue full; worker overloaded");
+        }
         if (profile_enabled) {
             row.rx_tid = Perf::tid();
             row.rx_cpu = Perf::cpu();

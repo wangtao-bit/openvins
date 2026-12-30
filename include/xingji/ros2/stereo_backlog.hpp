@@ -9,16 +9,39 @@ namespace xingji::fusion {
 class StereoBacklog {
 public:
     static constexpr std::size_t limit = 24;
-    bool expired(double span) const { return catching_up_ && span > 1.2; }
+    static constexpr double max_lag = 1.2;
+    static constexpr std::size_t startup_limit = 36; // 1.2 s at 30 Hz
+    bool expired(double span) const { return (catching_up_ || draining_startup_) && span > max_lag; }
+
+    // A cold worker may take longer than the 24-pair tracking queue to start.
+    // Keep all bootstrap measurements, only while IMU is arriving on time.
+    // Bound this one-time reserve by both exposure count and sensor time.
+    bool can_enqueue(std::size_t queued, double span, double imu_lag) {
+        if (queued < limit) {
+            draining_startup_ = false;
+            return true;
+        }
+        if ((started_ && !draining_startup_) || queued >= startup_limit || span > max_lag || imu_lag > .075)
+            return false;
+        draining_startup_ = true;
+        return true;
+    }
 
     // A valid stationary update can supply odometry before the first visual update.
     // Don't thin the bootstrap window, or a suspended estimator's input.
     bool completed(bool tracking, double stamp, double newest) {
         tracking_ = tracking;
         const double lag = newest - stamp;
+        started_ |= tracking;
+        if (started_ && !tracking)
+            draining_startup_ = false;
+        // The first frame after an IMU callback stall can be stale even
+        // when the camera FIFO has not yet dropped any exposures.
+        if (tracking && lag > .150)
+            catching_up_ = true;
         if (lag <= .075)
             catching_up_ = false;
-        return !catching_up_ || lag <= .150;
+        return lag <= .150;
     }
 
     // Zero means keep all. Never change the head: it can already be in preparation.
@@ -46,6 +69,7 @@ public:
     std::size_t skips() const { return skips_; }
 
 private:
+    bool started_ = false, draining_startup_ = false;
     bool tracking_ = false, catching_up_ = false;
     std::size_t skips_ = 0;
 };

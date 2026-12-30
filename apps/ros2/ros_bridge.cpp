@@ -83,8 +83,11 @@ void RosBridge::setup_subscribers(std::shared_ptr<xingji::sensing::ConfigReader>
             imu_rx_group = _node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
             options.callback_group = imu_rx_group;
         }
+        // At 400 Hz, 128 samples cover only 320 ms of executor delay. Keep
+        // one full catch-up interval on the ordered path. The independent
+        // IMU timestamp, gap and FIFO checks still apply to every sample.
         sub_imu = _node->create_subscription<SensorCombined>(
-            "/fmu/out/sensor_combined", rclcpp::SensorDataQoS().keep_last(128),
+            "/fmu/out/sensor_combined", rclcpp::SensorDataQoS().keep_last(ordered ? 512 : 128),
             [this](SensorCombined::ConstSharedPtr msg) {
                 const auto start = profile_enabled ? Perf::Clock::now() : Perf::Time{};
                 if (msg->timestamp == 0 ||

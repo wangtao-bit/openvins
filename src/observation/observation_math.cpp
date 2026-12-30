@@ -24,6 +24,7 @@
 #include "xingji/observation/observation_math.hpp"
 
 #include "xingji/filter/filter_state.hpp"
+#include "xingji/tracking/track_history.hpp"
 
 #include "xingji/math/rotation_math.hpp"
 
@@ -197,20 +198,21 @@ void ObservationMath::get_feature_jacobian_representation(std::shared_ptr<Filter
 }
 
 void ObservationMath::get_feature_jacobian_full(std::shared_ptr<FilterState> state, LinearizedTrack& feature,
+                                                const TrackHistory& measurements,
                                                 Eigen::MatrixXd& H_f, Eigen::MatrixXd& H_x,
                                                 Eigen::VectorXd& res,
                                                 std::vector<std::shared_ptr<StateBlock>>& x_order) {
 
     // Total number of measurements for this feature
     int total_meas = 0;
-    for (auto const& pair : feature.timestamps) {
+    for (auto const& pair : measurements.timestamps) {
         total_meas += (int)pair.second.size();
     }
 
     // Compute the size of the states involved with this feature
     int total_hx = 0;
     std::unordered_map<std::shared_ptr<StateBlock>, size_t> map_hx;
-    for (auto const& pair : feature.timestamps) {
+    for (auto const& pair : measurements.timestamps) {
 
         // Our extrinsics and intrinsics
         std::shared_ptr<RigidPose> calibration = state->_calib_IMUtoCAM.at(pair.first);
@@ -231,10 +233,10 @@ void ObservationMath::get_feature_jacobian_full(std::shared_ptr<FilterState> sta
         }
 
         // Loop through all measurements for this specific camera
-        for (size_t m = 0; m < feature.timestamps[pair.first].size(); m++) {
+        for (size_t m = 0; m < pair.second.size(); m++) {
 
             // Add this clone if it is not added already
-            std::shared_ptr<RigidPose> clone_Ci = state->_clones_IMU.at(feature.timestamps[pair.first].at(m));
+            std::shared_ptr<RigidPose> clone_Ci = state->_clones_IMU.at(pair.second.at(m));
             if (map_hx.find(clone_Ci) == map_hx.end()) {
                 map_hx.insert({clone_Ci, total_hx});
                 x_order.push_back(clone_Ci);
@@ -324,7 +326,7 @@ void ObservationMath::get_feature_jacobian_full(std::shared_ptr<FilterState> sta
 #endif
 
     // Loop through each camera for this feature
-    for (auto const& pair : feature.timestamps) {
+    for (auto const& pair : measurements.timestamps) {
 
         // Our calibration between the IMU and CAMi frames
         std::shared_ptr<VectorBlock> distortion = state->_cam_intrinsics.at(pair.first);
@@ -333,13 +335,13 @@ void ObservationMath::get_feature_jacobian_full(std::shared_ptr<FilterState> sta
         Eigen::Vector3d p_IinC = calibration->pos();
 
         // Loop through all measurements for this specific camera
-        for (size_t m = 0; m < feature.timestamps[pair.first].size(); m++) {
+        for (size_t m = 0; m < pair.second.size(); m++) {
 
             //=========================================================================
             //=========================================================================
 
             // Get current IMU clone state
-            std::shared_ptr<RigidPose> clone_Ii = state->_clones_IMU.at(feature.timestamps[pair.first].at(m));
+            std::shared_ptr<RigidPose> clone_Ii = state->_clones_IMU.at(pair.second.at(m));
             Eigen::Matrix3d R_GtoIi = clone_Ii->Rot();
             Eigen::Vector3d p_IiinG = clone_Ii->pos();
 
@@ -356,8 +358,8 @@ void ObservationMath::get_feature_jacobian_full(std::shared_ptr<FilterState> sta
             uv_dist = state->_cam_intrinsics_cameras.at(pair.first)->distort_d(uv_norm);
 
             // Our residual
-            Eigen::Vector2d uv_m;
-            uv_m << (double)feature.uvs[pair.first].at(m)(0), (double)feature.uvs[pair.first].at(m)(1);
+            const auto& pixel = measurements.uvs.at(pair.first).at(m);
+            const Eigen::Vector2d uv_m(pixel(0), pixel(1));
             res.block(2 * c, 0, 2, 1) = uv_m - uv_dist;
 
             //=========================================================================

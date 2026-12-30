@@ -1,4 +1,5 @@
 // X5 ROS 2 Humble recorder. Keep disk stalls and JPEG work off the DDS executor.
+#include <nav_msgs/msg/odometry.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <px4_msgs/msg/sensor_combined.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -30,12 +31,16 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Image = sensor_msgs::msg::Image;
 using Imu = px4_msgs::msg::SensorCombined;
+using Odom = nav_msgs::msg::Odometry;
 namespace fs = std::filesystem;
 constexpr size_t MiB = 1024 * 1024;
 constexpr size_t raw_capacity = 96 * MiB;
 constexpr size_t compressed_capacity = 64 * MiB;
 constexpr size_t reserve = 3072 * MiB;
-const std::array<std::string, 3> topics = {"/image_left_raw", "/image_right_raw", "/fmu/out/sensor_combined"};
+// Wire order must match record_to_pc.py. Odometry can start after initialization.
+constexpr size_t odom_index = 3;
+const std::array<std::string, 4> topics = {
+    "/image_left_raw", "/image_right_raw", "/fmu/out/sensor_combined", "/xingji/odomimu"};
 volatile std::sig_atomic_t interrupted = 0;
 void stop(int) { interrupted = 1; }
 
@@ -203,7 +208,7 @@ void record(const fs::path &folder, bool jpeg, const fs::path &ready) {
     check_space(folder.parent_path());
   }
   Destination bag(folder);
-  // Keep encoding through short disk/network stalls. IMU and images use
+  // Keep encoding through short disk/network stalls. All four streams use
   // the same FIFO so their relative order is preserved.
   Pipeline output(jpeg ? compressed_capacity : raw_capacity, stream ? "发送" : "写盘");
   auto encoder = jpeg ? std::make_unique<Pipeline>(raw_capacity, "编码") : nullptr;
@@ -242,12 +247,18 @@ void record(const fs::path &folder, bool jpeg, const fs::path &ready) {
     stats[2].observe(msg->timestamp * 1000, 4000000);
     queue_message(sizeof(Imu), [=, &bag] { bag.write(*msg, 2, received); });
   });
+  subs[odom_index] = node->create_subscription<Odom>(topics[odom_index], rclcpp::QoS(64), [&](Odom::ConstSharedPtr msg) {
+    const auto received = wall.now();
+    stats[odom_index].observe(rclcpp::Time(msg->header.stamp).nanoseconds(), 50000000);
+    const auto bytes = sizeof(Odom) + msg->header.frame_id.size() + msg->child_frame_id.size();
+    queue_message(bytes, [=, &bag] { bag.write(*msg, odom_index, received); });
+  });
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  std::cerr << "已订阅双目和 IMU，收到即" << (stream ? "传送到电脑" : "录制到 " + folder.string()) << (jpeg ? " JPEG 90" : " 原图")
+  std::cerr << "已订阅双目、IMU 和 /xingji/odomimu，收到即" << (stream ? "传送到电脑" : "录制到 " + folder.string()) << (jpeg ? " JPEG 90" : " 原图")
             << std::endl;
   if (stream) {
-    send_bytes("X5BAG02\n", 8);
+    send_bytes("X5BAG03\n", 8);
   } else {
     std::ofstream marker;
     marker.exceptions(std::ios::failbit | std::ios::badbit);
@@ -256,9 +267,9 @@ void record(const fs::path &folder, bool jpeg, const fs::path &ready) {
     marker.close();
   }
   auto check = Clock::now(), report = check + 10s;
-  bool all_seen = false;
+  bool sensors_seen = false, odom_seen = false, odom_stale = false;
   auto status = [&] {
-    std::cerr << "已接收左/右/IMU";
+    std::cerr << "已接收左/右/IMU/里程计";
     for (auto &s : stats)
       std::cerr << ' ' << s.count;
     std::cerr << "，异常间隔次数";
@@ -277,8 +288,8 @@ void record(const fs::path &folder, bool jpeg, const fs::path &ready) {
         std::cerr << "，尚未收到 " << topics[i];
     std::cerr << std::endl;
   };
-  // Sources can start independently. Save each sample immediately; only
-  // apply the interruption watchdog once all three sources have appeared.
+  // Do not let a late or interrupted VIO stream disable the sensor watchdog
+  // or lose the raw measurements needed to diagnose that interruption.
   while (!interrupted && rclcpp::ok()) {
     executor.spin_once(50ms);
     auto now = Clock::now();
@@ -298,13 +309,21 @@ void record(const fs::path &folder, bool jpeg, const fs::path &ready) {
       status();
       report = now + 10s;
     }
-    if (!all_seen) {
-      all_seen = std::all_of(stats.begin(), stats.end(), [](const Stream &s) { return s.count != 0; });
-      if (!all_seen)
+    const auto &odom = stats[odom_index];
+    if (odom.count) {
+      const bool stale = now - odom.last > 5s;
+      if (!odom_seen || stale != odom_stale)
+        std::cerr << (stale ? "警告：里程计中断超过 5 秒，继续录制双目和 IMU。" : "正在录制 /xingji/odomimu。") << std::endl;
+      odom_stale = stale;
+      odom_seen = true;
+    }
+    if (!sensors_seen) {
+      sensors_seen = std::all_of(stats.begin(), stats.begin() + odom_index, [](const Stream &s) { return s.count != 0; });
+      if (!sensors_seen)
         continue;
       std::cerr << "左目、右目和 IMU 均已收到数据。" << std::endl;
     }
-    for (size_t i = 0; i < stats.size(); ++i)
+    for (size_t i = 0; i < odom_index; ++i)
       if (now - stats[i].last > 5s)
         throw std::runtime_error(topics[i] + " 中断超过 5 秒，停止录制");
   }
@@ -314,7 +333,9 @@ void record(const fs::path &folder, bool jpeg, const fs::path &ready) {
   bag.close();
   status();
   std::cerr << (stream ? "板端传输已结束" : "录包已关闭 " + folder.string()) << std::endl;
-  for (size_t i = 0; i < stats.size(); ++i)
+  if (!stats[odom_index].count)
+    std::cerr << "警告：本次未录到 /xingji/odomimu，请检查定位是否启动并初始化。" << std::endl;
+  for (size_t i = 0; i < odom_index; ++i)
     if (!stats[i].count)
       throw std::runtime_error(topics[i] + " 未录到数据");
   if (!stream)

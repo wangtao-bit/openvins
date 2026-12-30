@@ -155,6 +155,8 @@ void RosBridge::ordered_loop() {
         row.imu_batch_samples = batch.size();
         Perf::current() = profile_enabled ? &row : nullptr;
         const auto begin = Clock::now();
+        if (prepared)
+            prepared->deadline = begin + std::chrono::nanoseconds(1000000000 / 30);
         mark_worker_phase(WorkerPhase::FeedingImu);
         for (const auto& imu : batch)
             _app->ingest_imu(imu);

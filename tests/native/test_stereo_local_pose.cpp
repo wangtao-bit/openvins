@@ -14,6 +14,77 @@ static void check(bool condition, const char* why) {
 
 namespace xingji::fusion {
 struct TravelTest {
+    static void background(const LocalPoseTracker::Rig& rig, const Mat& left, const Mat& right) {
+        using Tracker = MotionPoseTracker;
+        const auto I = Matx33d::eye();
+        Tracker tracker;
+        Tracker::Sample sample{I, Vec3d(), Vec3d(), true, true};
+        sample.async_revisit = true;
+        auto step = [&](double t, const Matx33d* gyro) {
+            tracker.current.stamp = t;
+            tracker.recover_turn(rig, sample, gyro, .033, left, right);
+        };
+        tracker.turn.still = .17;
+        step(10., &I);
+        check(tracker.turn_job.valid() && tracker.turn.awaiting_result, "no background anchor");
+        tracker.turn_job.wait();
+        step(10.033, &I);
+        check(!tracker.turn_job.valid() && !tracker.turn.awaiting_result, "anchor was not consumed");
+        // Only two distinct exposures may confirm a turn, even when
+        // observations are collected a camera period after dispatch.
+        Matx33d spin;
+        Rodrigues(Vec3d(0, 0, .2), spin);
+        step(10.066, &spin);
+        check(tracker.turn_job.valid(), "revisit was not scheduled");
+        tracker.turn_job.wait();
+        step(10.099, &I);
+        check(!tracker.output().turn_confirmed && tracker.output().turn_inliers >= 16 &&
+                  tracker.turn.candidate == 10.066 && tracker.turn_job.valid(),
+              "first measurement was lost, retimed or confirmed too early");
+        tracker.turn_job.wait();
+        step(10.132, &I);
+        check(tracker.output().turn_confirmed && tracker.turn.confirmed == 10.099,
+              "missed consistent observations or used delivery time");
+        const auto last = tracker.turn.candidate;
+        Tracker::TurnResult invalid;
+        invalid.stamp = 10.15;
+        invalid.reference = 9.9;
+        invalid.inliers = 32;
+        tracker.accept_revisit(invalid);
+        check(tracker.turn.candidate == last, "observation from a different anchor accepted");
+        sample.defer_revisit = true;
+        std::promise<Tracker::TurnResult> delayed;
+        tracker.turn_job = delayed.get_future();
+        tracker.turn.last_check = 10.15;
+        tracker.turn.awaiting_result = true;
+        invalid.reference = 10.;
+        delayed.set_value(std::move(invalid));
+        step(10.24, &I);
+        check(tracker.turn.candidate == last && !tracker.output().turn_confirmed,
+              "late observation applied after its freshness limit");
+        sample.defer_revisit = false;
+        // Simulate a slow worker. Neither waiting for a pose nor resetting
+        // the tracker may block on an unfinished future.
+        for (int action = 0; action < 3; ++action) {
+            tracker.reset();
+            std::promise<Tracker::TurnResult> work;
+            tracker.turn_job = work.get_future();
+            tracker.turn.awaiting_result = true;
+            tracker.turn.last_check = 15.;
+            step(15.033, action == 1 ? nullptr : &I);
+            check(tracker.turn_job.valid(), "outstanding job replaced");
+            if (action == 0)
+                tracker.reset();
+            Tracker::TurnResult stale;
+            stale.stamp = 15.;
+            stale.tracker.update(rig, 15., I, {}, .01, left, right);
+            work.set_value(std::move(stale));
+            step(action == 2 ? 15.3 : 15.066, &I);
+            check(!tracker.turn_job.valid() && tracker.turn.key.output().stamp < 0,
+                  "stale anchor survived reset, missing gyro or timeout");
+        }
+    }
+
     static void run() {
         MotionPoseTracker estimator;
         MotionPoseTracker::Sample sample{Matx33d::eye(), Vec3d(3, 0, 0), Vec3d()};
@@ -87,7 +158,7 @@ struct TravelTest {
 
 int main() {
     xingji::fusion::TravelTest::run();
-    setNumThreads(1);
+    setNumThreads(0);
     LocalPoseTracker::Rig rig;
     rig.K[0] = rig.K[1] = Matx33d(240, 0, 160, 0, 240, 120, 0, 0, 1);
     rig.D[0] = rig.D[1] = Vec4d();
@@ -105,6 +176,27 @@ int main() {
         return result;
     };
     right = translate(left, -6.4);
+    xingji::fusion::TravelTest::background(rig, left, right);
+    Mat large(640, 1280, CV_8U, Scalar(80)), small_left = large, small_right = large;
+    const auto scaled = LocalPoseTracker::recovery_pair(rig, small_left, small_right);
+    check(large.size() == Size(1280, 640) && small_left.size() == Size(640, 320) &&
+              small_right.size() == small_left.size() && scaled.K[0](0, 0) == 120 &&
+              scaled.K[1](0, 2) == 79.75 && scaled.t_rl == rig.t_rl,
+          "wrong recovery calibration");
+    LocalPoseTracker compact;
+    int streak = 0;
+    double stamp = 10.;
+    for (int i = 0; i < 5; ++i) {
+        const double dt = (i == 3 ? 2. : 1.) / 30.;
+        stamp += dt;
+        compact.request_recovery(stamp, true);
+        const auto& cur = compact.update(rig, stamp, Matx33d::eye(), Vec3d(), .2, left, right);
+        streak = LocalPoseTracker::confirmed_matches(streak, cur, dt, true);
+        if (i == 3)
+            check(!LocalPoseTracker::confirmed_matches(2, cur, dt, false), "legacy timing changed");
+    }
+    check(streak == 4, "lost short-gap visual recovery");
+    check(!LocalPoseTracker::confirmed_matches(streak, compact.output(), .10, true), "stale observation");
     LocalPoseTracker tracker;
     auto feed = [&](double stamp, double x, double speed, const Mat& l, const Mat& r) {
         return tracker.update(rig, stamp, Matx33d::eye(), Vec3d(x, 0, 0), speed, l, r);

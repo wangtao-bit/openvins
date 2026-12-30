@@ -56,5 +56,5 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/realtime/record_long.cpp")
   target_link_directories(record_long PRIVATE "${ros}/lib" "${px4}/lib")
   target_link_libraries(record_long PRIVATE opencv_core opencv_imgcodecs rosbag2_cpp rosbag2_storage rclcpp rcl rcutils rmw
     rcpputils tracetools rosidl_typesupport_cpp rosidl_runtime_c sensor_msgs__rosidl_typesupport_cpp
-    px4_msgs__rosidl_typesupport_cpp libstatistics_collector statistics_msgs__rosidl_typesupport_cpp pthread)
+    nav_msgs__rosidl_typesupport_cpp px4_msgs__rosidl_typesupport_cpp libstatistics_collector statistics_msgs__rosidl_typesupport_cpp pthread)
 endif()

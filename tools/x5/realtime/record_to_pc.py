@@ -1,4 +1,4 @@
-"""从 X5 经 SSH 只录左右目和 IMU 到电脑。不启动或停止定位、相机和 IMU 数据源。按 Ctrl+C 结束录包。"""
+"""从 X5 经 SSH 录制左右目、IMU 和定位里程计到电脑。不启动或停止定位、相机和 IMU 数据源。按 Ctrl+C 结束录包。"""
 import argparse
 from contextlib import contextmanager
 import os
@@ -11,11 +11,13 @@ import struct
 import subprocess
 import time
 
-from record_shake import IMU, LEFT, MIB, RIGHT, TOPICS as SHAKE_TOPICS
+from record_shake import IMU, LEFT, MIB, POSE as ODOM, RIGHT, TOPICS as SHAKE_TOPICS
 
-TOPICS = {name: SHAKE_TOPICS[name] for name in (LEFT, RIGHT, IMU)}
+# Preserve the first three wire indices and append the full odometry CDR.
+SENSORS = (LEFT, RIGHT, IMU)
+TOPICS = {name: SHAKE_TOPICS[name] for name in (*SENSORS, ODOM)}
 HEADER = struct.Struct('<BIq')
-MAGIC = b'X5BAG02\n'
+MAGIC = b'X5BAG03\n'
 MIN_FREE = 5 * 1024 * MIB
 
 
@@ -86,25 +88,28 @@ def decode_bag(source, folder):
     for item in metadata.topics_with_message_count:
         info = item.topic_metadata
         if info.name not in expected:
-            continue  # Older captures may also contain an estimator output.
+            continue  # Ignore unrelated topics from other capture tools.
         if expected[info.name] != info.type or info.serialization_format != 'cdr':
             raise ValueError(f'非长录 JPEG 包或话题类型不符 {info.name}')
         counts[info.name] = item.message_count
-    if not all(counts.get(name) for name in expected):
+    if not all(counts.get(name) for name in (*images, IMU)):
         raise ValueError('没有找到完整的双目 JPEG 和 IMU 数据')
-    reader.set_filter(bag.StorageFilter(topics=list(expected)))
+    # Old three-stream bags must decode without inventing an odometry topic.
+    reader.set_filter(bag.StorageFilter(topics=list(counts)))
     total = sum(counts.values())
     frame_count = sum(counts[name] for name in images)
-    estimate = frame_count * 1280 * 640 * 1.03 + total * 512
+    estimate = frame_count * 1280 * 640 * 1.03 + total * 512 + counts.get(ODOM, 0) * 1024
     if shutil.disk_usage(folder.parent).free < MIN_FREE + estimate:
         raise ValueError(f'解码预计需要 {estimate / 1e9:.1f} GB，另需保留 5 GiB 空间')
     print(f'解码到 {folder}，JPEG 压缩损失的像素无法恢复。')
     count = 0
-    with open_bag(folder, topics(True)) as writer:
+    streams = [(name, kind) for name, kind in topics(True) if name != ODOM or name in counts]
+    with open_bag(folder, streams) as writer:
         while reader.has_next():
             if count % 500 == 0 and shutil.disk_usage(folder.parent).free < MIN_FREE:
                 raise RuntimeError('电脑剩余空间不足 5 GiB')
             name, payload, stamp = reader.read_next()
+            counts[name] -= 1
             if name in images:
                 msg = deserialize_message(payload, CompressedImage)
                 try:
@@ -119,13 +124,13 @@ def decode_bag(source, folder):
                 name = images[name]
             writer.write(name, payload, stamp)
             count += 1
-    if count != total:
+    if count != total or any(counts.values()):
         raise ValueError(f'解码消息数不符 {count}/{total}')
     print(f'解码完成，共 {count} 条消息，目录 {folder}')
 
 
 def capture(folder, raw, seconds):
-    release = os.environ.get('X5_RELEASE', '/home/sunrise/openvins-releases/x5-E17-6589bfff')
+    release = os.environ.get('X5_RELEASE', '/home/sunrise/xingji-releases/x5-bc09g0D2')
     ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'Compression=no',
            '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3',
            os.environ.get('X5_SSH', 'sunrise@192.168.0.102')]
@@ -163,7 +168,7 @@ def capture(folder, raw, seconds):
             raise RuntimeError('电脑剩余空间不足 5 GiB')
         if start and now >= report:
             report = now + 10
-            print(f'订阅已就绪 {now-start:.1f} 秒，已写入左/右/IMU {counts}')
+            print(f'订阅已就绪 {now-start:.1f} 秒，已写入左/右/IMU/里程计 {counts}')
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, request_stop)
@@ -177,17 +182,20 @@ def capture(folder, raw, seconds):
         with open_bag(folder, streams) as writer:
             if stop:
                 raise RuntimeError('已取消，尚未开始录制')
-            print(f'订阅已就绪，只录左右目和 IMU，收到即写入电脑 {folder}，按 Ctrl+C 停止录包。')
+            print(f'订阅已就绪，录制左右目、IMU 和 /xingji/odomimu，收到即写入电脑 {folder}，按 Ctrl+C 停止录包。')
             print('不会启动定位或传感器。请自行启动所需数据源。')
             start = time.monotonic()
             report = start + 10
             for index, payload, stamp in receive(fd, poll):
                 writer.write(streams[index][0], payload, stamp)
                 counts[index] += 1
-        print(f'录包已关闭 {folder}，左/右/IMU {counts}')
+        print(f'录包已关闭 {folder}，左/右/IMU/里程计 {counts}')
         code = proc.wait(timeout=5)
-        if not all(counts):
-            raise RuntimeError('缺少数据 ' + '、'.join(streams[i][0] for i, n in enumerate(counts) if not n))
+        missing = [name for name, count in zip(SENSORS, counts) if not count]
+        if missing:
+            raise RuntimeError('缺少数据 ' + '、'.join(missing))
+        if not counts[-1]:
+            print(f'警告：本次未录到 {ODOM}，已保留双目和 IMU 数据。')
         if code != 0 or not closing:
             raise RuntimeError('板端提前退出或 SSH 中断')
     finally:

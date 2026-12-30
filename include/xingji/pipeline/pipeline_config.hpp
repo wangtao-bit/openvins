@@ -450,6 +450,7 @@ struct PipelineConfig {
     bool stereo_travel_robust = false;
     bool stereo_turn_recovery = false;
     bool stereo_adaptive_motion = false;
+    bool stereo_budgeted_recovery = false;
     bool rapid_rotation_noise = false;
     /// Check sustained stereo/gyro disagreement before increasing rapid-turn gyro uncertainty.
     bool stereo_rotation_check = false;
@@ -572,6 +573,9 @@ struct PipelineConfig {
             parser->parse_config("stereo_travel_robust", stereo_travel_robust, false);
             parser->parse_config("stereo_turn_recovery", stereo_turn_recovery, false);
             parser->parse_config("stereo_adaptive_motion", stereo_adaptive_motion, false);
+            parser->parse_config("stereo_budgeted_recovery", stereo_budgeted_recovery, false);
+            if (stereo_budgeted_recovery && !stereo_adaptive_motion)
+                throw std::runtime_error("stereo_budgeted_recovery requires stereo_adaptive_motion");
             if (stereo_adaptive_motion && (!stereo_turn_recovery || !stationary_recovery))
                 throw std::runtime_error(
                     "stereo_adaptive_motion requires stereo_turn_recovery and stationary_recovery");
@@ -632,6 +636,7 @@ struct PipelineConfig {
         PRINT_DEBUG("  - grid X by Y: %d by %d\n", grid_x, grid_y);
         PRINT_DEBUG("  - min px dist: %d\n", min_px_dist);
         PRINT_DEBUG("  - hist method: %d\n", (int)histogram_method);
+        PRINT_DEBUG("  - budgeted stereo recovery: %d\n", (int)stereo_budgeted_recovery);
         PRINT_DEBUG("  - adaptive motion: %d\n", (int)stereo_adaptive_motion);
         PRINT_DEBUG("  - stereo turn recovery: %d\n", (int)stereo_turn_recovery);
         PRINT_DEBUG("  - stereo travel robust: %d\n", (int)stereo_travel_robust);

@@ -8,11 +8,11 @@ runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
 marker=$runtime/openvins-x5-long.path
 usage() {
   cat <<'HELP'
-record-long start  [--dir 外置盘目录] [--raw]   后台订阅左右目和 IMU，收到即写盘
+record-long start  [--dir 外置盘目录] [--raw]   后台订阅左右目、IMU 和里程计，收到即写盘
 record-long check  [--dir 外置盘目录] [--raw]   检查磁盘，不启动服务
 record-long status                            查看录制位置、计数和最近日志
 record-long stop                              写完并关闭板端录包
-只录传感器数据，不启动或停止定位、相机和 IMU 数据源。可在数据发布前启动录制。
+不启动或停止定位、相机和 IMU。定位有输出后自动录入 /xingji/odomimu。
 默认保存 JPEG 90 到 ~/xingji-recordings。--raw 保留原图，建议用高速外置盘。
 HELP
 }
@@ -102,6 +102,6 @@ for ((i=0; i<150; ++i)); do
 done
 if [[ ! -s $marker || $(cat "$marker") != "$folder" ]] || ! active; then fail '录制服务未就绪。'; fi
 trap - EXIT
-echo "订阅已就绪，只录左右目和 IMU，收到即写入 $folder"
+echo "订阅已就绪，录制左右目、IMU 和里程计，收到即写入 $folder"
 echo '不会启动定位或传感器。请自行启动所需数据源。'
 echo "录制在后台继续。结束请执行 $r/record-long stop"

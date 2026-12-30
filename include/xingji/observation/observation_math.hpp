@@ -25,9 +25,13 @@
 
 #include <Eigen/Eigen>
 #include <memory>
-#include <unordered_map>
+#include <vector>
 
 #include "xingji/model/point_parameterization.hpp"
+
+namespace xingji::sensing {
+class TrackHistory;
+}
 
 namespace xingji::model {
 class StateBlock;
@@ -50,21 +54,12 @@ class FilterState;
 class ObservationMath {
 public:
     /**
-   * @brief Feature object that our ObservationMath leverages, has all measurements and means
+   * @brief Feature parameterization and linearization points. Measurements remain in the source track.
    */
     struct LinearizedTrack {
 
         /// Unique ID of this feature
         size_t featid;
-
-        /// UV coordinates that this feature has been seen from (mapped by camera ID)
-        std::unordered_map<size_t, std::vector<Eigen::VectorXf>> uvs;
-
-        // UV normalized coordinates that this feature has been seen from (mapped by camera ID)
-        std::unordered_map<size_t, std::vector<Eigen::VectorXf>> uvs_norm;
-
-        /// Timestamps of each UV measurement (mapped by camera ID)
-        std::unordered_map<size_t, std::vector<double>> timestamps;
 
         /// What representation our feature is in
         xingji::model::PointParameterization::Representation feat_representation;
@@ -107,12 +102,14 @@ public:
    *
    * @param[in] state State of the filter system
    * @param[in] feature Feature we want to get Jacobians of (must have feature means)
+   * @param[in] measurements Camera observations owned by the caller
    * @param[out] H_f Jacobians in respect to the feature error state
    * @param[out] H_x Extra Jacobians in respect to the state (for example anchored pose)
    * @param[out] res Measurement residual for this feature
    * @param[out] x_order Extra variables our extra Jacobian has (for example anchored pose)
    */
     static void get_feature_jacobian_full(std::shared_ptr<FilterState> state, LinearizedTrack& feature,
+                                          const xingji::sensing::TrackHistory& measurements,
                                           Eigen::MatrixXd& H_f, Eigen::MatrixXd& H_x, Eigen::VectorXd& res,
                                           std::vector<std::shared_ptr<xingji::model::StateBlock>>& x_order);
 

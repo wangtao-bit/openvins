@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 
 # E16 and E17 are board releases that use E15 replay semantics.
-REVISIONS = (*range(1, 16), *range(18, 27))
+REVISIONS = (*range(1, 16), *range(18, 28))
 
 
 @lru_cache(maxsize=None)
@@ -199,7 +199,7 @@ def check_backend(run, group, frames):
     if group in profiles_since(22):
         check_local(run, frames, trace)
     if group in profiles_since(23):
-        check_travel(run, frames, trace, group in profiles_since(24), group in profiles_since(25), group == 'E26')
+        check_travel(run, frames, trace, group in profiles_since(24), group in profiles_since(25), group in profiles_since(26))
     last_recovery = -math.inf
     recent = deque(maxlen=3)
     slow = deque(maxlen=5)

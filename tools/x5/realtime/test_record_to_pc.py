@@ -17,7 +17,7 @@ class StreamTest(unittest.TestCase):
             return list(pc.receive(reader.fileno(), lambda: None))
 
     def test_mixed_stream(self):
-        messages = [(2, b'imu', 9), (0, b'left', 11), (2, b'imu', 13), (1, b'right', 15)]
+        messages = [(2, b'imu', 9), (3, b'odom', 10), (0, b'left', 11), (2, b'imu', 13), (1, b'right', 15)]
         wire = b''.join(pc.HEADER.pack(i, len(data), stamp) + data for i, data, stamp in messages)
         self.assertEqual(self.read(wire), messages)
 
@@ -28,16 +28,18 @@ class StreamTest(unittest.TestCase):
                 self.read(packet[:n])
 
     def test_invalid_header(self):
-        for fields in [(3, 50, 11), (4, 50, 11), (1, 0, 11), (2, 2 * pc.MIB + 1, 11), (1, 1, -1)]:
+        for fields in [(4, 50, 11), (255, 50, 11), (1, 0, 11), (2, 2 * pc.MIB + 1, 11), (1, 1, -1)]:
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.read(pc.HEADER.pack(*fields))
 
     def test_raw_order(self):
-        self.assertEqual(list(pc.TOPICS), ['/image_left_raw', '/image_right_raw', '/fmu/out/sensor_combined'])
+        self.assertEqual(list(pc.TOPICS), ['/image_left_raw', '/image_right_raw',
+                                           '/fmu/out/sensor_combined', '/xingji/odomimu'])
+        self.assertEqual(pc.topics(True)[3], ('/xingji/odomimu', 'nav_msgs/msg/Odometry'))
         self.assertEqual(pc.topics(True), list(pc.TOPICS.items()))
         self.assertEqual(pc.topics(False)[2:], pc.topics(True)[2:])
 
-    def test_only_starts_sensor_stream(self):
+    def test_starts_only_recorder(self):
         for raw, mode in [(False, 'jpeg'), (True, 'raw')]:
             with self.subTest(mode=mode), patch.dict(os.environ, X5_RELEASE='/mock'), \
                  patch.object(pc.subprocess, 'Popen') as popen, patch.object(pc.signal, 'signal'), \
@@ -51,12 +53,19 @@ class StreamTest(unittest.TestCase):
 
 
 class BagTest(unittest.TestCase):
-    def test_decode_keeps_sensor_timestamps_and_drops_legacy_pose(self):
+    def test_decode_preserves_odometry(self):
+        self.check_decode(with_odom=True)
+
+    def test_decode_legacy_sensor_only_bag(self):
+        self.check_decode(with_odom=False)
+
+    def check_decode(self, with_odom):
         import cv2
         import numpy as np
         import rosbag2_py as bag
         from rclpy.serialization import deserialize_message, serialize_message
         from sensor_msgs.msg import CompressedImage, Image
+        from nav_msgs.msg import Odometry
 
         msg = CompressedImage(format='mono8; jpeg compressed mono8')
         msg.header.frame_id = 'stereo'
@@ -67,10 +76,20 @@ class BagTest(unittest.TestCase):
         msg.data.frombytes(encoded.tobytes())
         data = serialize_message(msg)
         # Non-image CDRs are opaque to the host and need no local px4_msgs.
-        values = [data, data, b'imu', b'pose']
+        odom = Odometry()
+        odom.header.stamp.sec, odom.header.stamp.nanosec = 15, 123456789
+        odom.header.frame_id, odom.child_frame_id = 'global', 'imu'
+        odom.pose.pose.position.x = -1.25
+        odom.pose.pose.orientation.w = 1.
+        odom.twist.twist.linear.z = .4
+        odom.pose.covariance[0] = .05
+        odom.twist.covariance[35] = .01
+        values = [data, data, b'imu']
+        if with_odom:
+            values.append(serialize_message(odom))
         with TemporaryDirectory() as d:
             src, dest = Path(d) / 'bag', Path(d) / 'decoded'
-            streams = pc.topics(False) + [('/xingji/odomimu', 'nav_msgs/msg/Odometry')]
+            streams = pc.topics(False)[:len(values)]
             with pc.open_bag(src, streams) as writer:
                 for i, (name, _) in enumerate(streams):
                     writer.write(name, values[i], 21_000_000_000 + i)
@@ -78,8 +97,9 @@ class BagTest(unittest.TestCase):
                 pc.decode_bag(src, dest)
             reader = bag.SequentialReader()
             reader.open(bag.StorageOptions(uri=str(dest), storage_id='sqlite3'), bag.ConverterOptions('', ''))
-            self.assertEqual({topic.name for topic in reader.get_all_topics_and_types()}, set(pc.TOPICS))
-            for i, name in enumerate(pc.TOPICS):
+            expected = dict(pc.topics(True)[:len(values)])
+            self.assertEqual({t.name: t.type for t in reader.get_all_topics_and_types()}, expected)
+            for i, name in enumerate(expected):
                 topic, payload, stamp = reader.read_next()
                 self.assertEqual((topic, stamp), (name, 21_000_000_000 + i))
                 if i < 2:
@@ -89,6 +109,8 @@ class BagTest(unittest.TestCase):
                     self.assertEqual(image.data.tobytes(), cv2.imdecode(encoded, cv2.IMREAD_GRAYSCALE).tobytes())
                 else:
                     self.assertEqual(payload, values[i])
+                    if name == pc.ODOM:
+                        self.assertEqual(deserialize_message(payload, Odometry), odom)
             self.assertFalse(reader.has_next())
 
 

@@ -85,7 +85,9 @@ void FusionEngine::update_local_pose(const ImageBatch& message, const PreparedSt
         sample.R_wi = R_wi;
         sample.robust = params.stereo_travel_robust;
         sample.turn_recovery = params.stereo_turn_recovery;
-        sample.defer_revisit = pending_pairs > 0;
+        sample.compact_revisit = params.stereo_budgeted_recovery;
+        sample.async_revisit = sample.compact_revisit && prepared.deadline != FramePerformance::Time{};
+        sample.defer_revisit = pending_pairs > 0 || !stationary.has_budget(16);
         sample.adaptive = params.stereo_adaptive_motion;
         sample.propagated_speed = propagated_speed;
         sample.support = stationary.support;
@@ -113,27 +115,37 @@ void FusionEngine::finish_stationary_check(const ImageBatch& message, bool zupt)
         params.stereo_adaptive_motion && state->_clones_IMU.size() >= 2 &&
         (state->_imu->Rot() * std::next(state->_clones_IMU.rbegin())->second->Rot().transpose()).trace() >
             1. + 2. * std::cos(.12);
-    if (params.stereo_adaptive_motion && was_valid && !zupt && stationary.support == 0 && small_turn &&
-        stationary.unsupported_time() > .25 && state->_timestamp == message.timestamp &&
-        state->_imu->vel().norm() < 3. && state->_imu->value().allFinite() && message.images.size() == 2) {
+    const bool limited = params.stereo_budgeted_recovery;
+    const bool weak = params.stereo_adaptive_motion && was_valid && !zupt && !stationary.reliable() &&
+                      small_turn && stationary.unsupported_time() > .25 &&
+                      state->_timestamp == message.timestamp && state->_imu->vel().norm() < 3. &&
+                      state->_imu->value().allFinite() && message.images.size() == 2;
+    if (weak && !stationary.defer_recovery() && stationary.has_budget(16)) {
+        auto* timing = FramePerformance::current();
+        const auto begin = timing ? FramePerformance::Clock::now() : FramePerformance::Time{};
         const auto old = recovery_tracker.output();
         cv::Matx33d rotation;
         cv::Vec3d xyz;
         cv::eigen2cv(state->_imu->Rot().transpose().eval(), rotation);
         cv::eigen2cv(state->_imu->pos(), xyz);
-        recovery_tracker.request_recovery(message.timestamp);
-        const auto& cur =
-            recovery_tracker.update(local_rig, message.timestamp, rotation, xyz, state->_imu->vel().norm(),
-                                    message.images[0], message.images[1]);
+        cv::Mat left = message.images[0], right = message.images[1];
+        const auto rig = limited ? LocalPoseTracker::recovery_pair(local_rig, left, right) : local_rig;
+        recovery_tracker.request_recovery(message.timestamp, limited);
+        const auto& cur = recovery_tracker.update(rig, message.timestamp, rotation, xyz,
+                                                  state->_imu->vel().norm(), left, right);
+        if (timing)
+            timing->spans.push_back({"recovery_stereo", begin, FramePerformance::Clock::now()});
         const double dt = cur.stamp - old.stamp;
-        recovery_streak =
-            cur.matched && cur.inliers >= 20 && dt > .01 && dt <= .05 ? std::min(recovery_streak + 1, 4) : 0;
-        if (recovery_streak >= 4) {
+        recovery_streak = LocalPoseTracker::confirmed_matches(recovery_streak, cur, dt, limited);
+        // Weak accepted tracks can maintain the reference, but never double
+        // count a velocity correction on a frame with a temporal update.
+        if (recovery_streak >= 4 && stationary.support == 0) {
             const cv::Vec3d vel = (cur.position - old.position) / dt;
             cv::cv2eigen(vel, visual_velocity);
             measured = true;
         }
-    } else {
+    } else if (!limited || !weak ||
+               !LocalPoseTracker::can_bridge(message.timestamp - recovery_tracker.output().stamp)) {
         recovery_streak = 0;
         recovery_tracker.reset();
     }

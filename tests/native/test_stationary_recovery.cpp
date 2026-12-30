@@ -138,16 +138,17 @@ static void recovery(bool traced) {
     check(FilterMath::full_covariance(f.state).llt().info() == Success, "non-positive recovery covariance");
 }
 
-static void adaptive_recovery() {
+static void adaptive_recovery(bool x5_resolution = false) {
     // 100 Hz raw IMU without PX4 integral counters. The original 400 Hz
     // detector cannot supply rest evidence on this input.
     Fixture f;
     f.monitor.enable_adaptive(true);
-    cv::Mat texture(240, 320, CV_8U), right, black = cv::Mat::zeros(240, 320, CV_8U);
+    const cv::Size size = x5_resolution ? cv::Size(1280, 640) : cv::Size(320, 240);
+    cv::Mat texture(size, CV_8U), right, black = cv::Mat::zeros(size, CV_8U);
     cv::RNG(73).fill(texture, cv::RNG::UNIFORM, 0, 255);
     cv::warpAffine(texture, right, cv::Matx23d(1, 0, -6, 0, 1, 0), texture.size());
     auto step = [&](const cv::Mat& left, const cv::Mat& second, bool vibration = false,
-                    bool supported = false, bool zupt = false) {
+                    bool supported = false, bool zupt = false, bool backlogged = false) {
         f.frame.timestamp = f.state->_timestamp = 10. + f.camera / 30.;
         for (; f.tick * 3 <= f.camera * 10; ++f.tick) {
             auto m = sample(10. + f.tick / 100., 0);
@@ -157,7 +158,7 @@ static void adaptive_recovery() {
         }
         f.frame.images = {left, second};
         f.tracks.fill(f.camera++, "new");
-        f.monitor.begin_frame(f.frame.timestamp);
+        f.monitor.begin_frame(f.frame.timestamp, backlogged);
         f.monitor.support = supported ? 1 : 0;
         return f.monitor.update(f.state, f.tracks, f.frame, zupt, 9.81);
     };
@@ -184,6 +185,17 @@ static void adaptive_recovery() {
     // image baseline, or cause a second velocity measurement at this stamp.
     step(texture, right, false, false, true);
     check(!f.monitor.recovery_kind(), "double update on standard ZUPT");
+    if (x5_resolution) {
+        for (int i = 0; i < 23; ++i) {
+            step(texture, right, false, false, false, true);
+            check(f.monitor.defer_recovery() && !f.monitor.recovery_kind(),
+                  "backlogged frames supplied velocity evidence");
+        }
+        check(f.monitor.valid(), "short backlog caused premature suspension");
+        step(texture, right);
+        check(!f.monitor.defer_recovery() && f.monitor.recovery_kind() == 1,
+              "recovery did not reuse the image baseline on catch-up");
+    }
     bool observed = false;
     for (int i = 0; i < 35; ++i) {
         step(texture, right);
@@ -209,7 +221,24 @@ static void adaptive_recovery() {
 
 int main() {
     cv::setNumThreads(1);
+    Fixture weak;
+    for (int i = 0; i < 14; ++i) {
+        weak.frame.timestamp = weak.state->_timestamp = 10 + i / 30.;
+        weak.monitor.begin_frame(weak.frame.timestamp, i % 3 == 2);
+        weak.monitor.set_stereo_quality(0, {});
+        weak.monitor.support = i % 3;
+        weak.monitor.update(weak.state, weak.tracks, weak.frame, false, 9.81);
+    }
+    check(weak.monitor.unsupported_time() > .4 && weak.monitor.needs_stereo_repair(),
+          "isolated inliers hid a persistent stereo outage");
+    weak.monitor.support = 3;
+    check(!weak.monitor.reliable(), "marginal temporal evidence without stereo");
+    weak.monitor.set_stereo_quality(5, Monitor::Clock::now() - std::chrono::milliseconds(1));
+    check(weak.monitor.reliable() && !weak.monitor.has_budget(16), "missed deadline or stereo evidence");
+    weak.monitor.begin_frame(11.);
+    check(weak.monitor.has_budget(16), "replay inherited a stale deadline");
     adaptive_recovery();
+    adaptive_recovery(true);
     timing(3780, 2500, Monitor::Timing);
     timing(5000, 2500, Monitor::None);
     timing(2500, 2500, Monitor::None);

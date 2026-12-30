@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "xingji/support/single_worker.hpp"
+#include <chrono>
+#include <memory>
+#include <future>
 #include <opencv2/core.hpp>
 #include <vector>
 
@@ -14,6 +18,8 @@ public:
         cv::Vec4d D[2];
         cv::Vec3d t_ci, t_rl;
     };
+    // Scale only auxiliary recovery work. The main filter always sees the original calibration.
+    static Rig recovery_pair(const Rig& rig, cv::Mat& left, cv::Mat& right);
     struct Output {
         double stamp = -1;
         cv::Vec3d position{};
@@ -25,7 +31,19 @@ public:
     const Output& update(const Rig& rig, double stamp, const cv::Matx33d& R_wi, const cv::Vec3d& p,
                          double speed, const cv::Mat& left, const cv::Mat& right);
     const Output& output() const { return current; }
-    void request_recovery(double stamp) { active_until = std::max(active_until, stamp + .35); }
+    // A single skipped 30 Hz exposure may be bridged. Never count a skip
+    // as an observation or reuse a velocity at a newer timestamp.
+    static bool can_bridge(double dt) { return dt > .01 && dt <= .075; }
+    static int confirmed_matches(int streak, const Output& cur, double dt, bool budgeted) {
+        return cur.matched && cur.inliers >= 20 && can_bridge(dt) && (budgeted || dt <= .05)
+                   ? std::min(streak + 1, 4)
+                   : 0;
+    }
+    void request_recovery(double stamp, bool limited = false) {
+        compact = limited;
+        coarse_detection = true;
+        active_until = std::max(active_until, stamp + .35);
+    }
 
 private:
     friend class MotionPoseTracker;
@@ -38,6 +56,7 @@ private:
         std::vector<cv::Point3d> points;
     };
     // The travel channel owns a separate adjacent-frame reference.
+    bool coarse_detection = false, compact = false;
     bool adjacent = false;
     bool revisit = false;
     void start(const Output& origin, const Rig& rig, const cv::Matx33d& R_wi,
@@ -81,6 +100,8 @@ public:
         double propagated_speed = -1;
         int support = 0;
         bool defer_revisit = false;
+        bool compact_revisit = false;
+        bool async_revisit = false;
     };
     struct Observation {
         cv::Vec3d delta{};
@@ -107,10 +128,24 @@ private:
     // short-baseline tracker. A revisit never becomes a second EKF update.
     struct TurnState {
         LocalPoseTracker key;
+        bool awaiting_result = false;
+        double last_backlog = -1;
         double still = 0, last_turn = -1, last_check = -1, candidate = -1, confirmed = -1;
         cv::Vec3d shift{}, target{}, proposed{}, pending{}, last_position{};
         double yaw = 0, target_yaw = 0, proposed_yaw = 0;
     } turn;
+    // One optional job with value-owned input, never a queue. Reset invalidates
+    // the result without waiting for the worker or freeing its images.
+    struct TurnResult {
+        LocalPoseTracker tracker;
+        double stamp = -1, reference = -1, yaw = 0;
+        cv::Vec3d shift{};
+        int inliers = 0;
+        std::chrono::steady_clock::time_point begin, end;
+    };
+    std::future<TurnResult> turn_job;
+    std::unique_ptr<SingleWorker<TurnResult>> turn_worker;
+    void accept_revisit(const TurnResult& match);
     void recover_turn(const LocalPoseTracker::Rig& rig, const Sample& sample, const cv::Matx33d* gyro,
                       double dt, const cv::Mat& left, const cv::Mat& right);
     Output corrected;

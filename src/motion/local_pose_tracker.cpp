@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xingji/motion/local_pose_tracker.hpp"
+#include "xingji/motion/recovery_corners.hpp"
+#include "xingji/tracking/gray_pyramid.hpp"
+#include "xingji/tracking/sparse_flow.hpp"
 #include "xingji/diagnostics/frame_performance.hpp"
+#include "xingji/diagnostics/logger.hpp"
+#include "xingji/support/console_language.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -23,8 +28,10 @@ std::vector<uchar> follow(const Pyramid& a, const Pyramid& b, const Pixels& x, P
     std::vector<uchar> ok, rev;
     std::vector<float> err;
     const TermCriteria criteria(TermCriteria::COUNT | TermCriteria::EPS, 18, .02);
-    calcOpticalFlowPyrLK(a, b, x, y, ok, err, patch, levels, criteria, OPTFLOW_USE_INITIAL_FLOW);
-    calcOpticalFlowPyrLK(b, a, y, back, rev, noArray(), patch, levels, criteria, OPTFLOW_USE_INITIAL_FLOW);
+    xingji::sensing::detail::sparse_flow(a, b, x, y, ok, err, patch, levels, criteria,
+                                         OPTFLOW_USE_INITIAL_FLOW);
+    xingji::sensing::detail::sparse_flow(b, a, y, back, rev, noArray(), patch, levels, criteria,
+                                         OPTFLOW_USE_INITIAL_FLOW);
     for (size_t i = 0; i < x.size(); ++i) {
         const Point2f p = y[i];
         ok[i] = ok[i] && rev[i] && err[i] < 24 && norm(back[i] - x[i]) < .65 && p.x >= 8 && p.y >= 8 &&
@@ -56,8 +63,8 @@ Flow bearingFlow(const Rig& rig, const Mat& prev, const Mat& image, const Matx33
     projectPoints(seed, Vec3d(), Vec3d(), rig.K[0], rig.D[0], projected);
     initial.assign(projected.begin(), projected.end());
     Pyramid l, r;
-    buildOpticalFlowPyramid(prev, l, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
-    buildOpticalFlowPyramid(image, r, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
+    xingji::sensing::detail::gray_pyramid(prev, l, patch, 3);
+    xingji::sensing::detail::gray_pyramid(image, r, patch, 3);
     const auto ok = follow(l, r, pixels, initial, 3);
     Pixels end;
     undistortPoints(initial, end, rig.K[0], rig.D[0]);
@@ -191,8 +198,22 @@ bool near_identity(const Matx33d& a, double angle) {
 } // namespace
 using namespace cv;
 
+LocalPoseTracker::Rig LocalPoseTracker::recovery_pair(const Rig& rig, Mat& left, Mat& right) {
+    if (left.cols < 1280 || left.rows < 640 || left.size() != right.size() || left.cols % 2 || left.rows % 2)
+        return rig;
+    // INTER_AREA averages two pixel centres. Distortion and metric baseline stay fixed.
+    const Matx33d scale(.5, 0, -.25, 0, .5, -.25, 0, 0, 1);
+    Rig result = rig;
+    for (auto& K : result.K)
+        K = scale * K;
+    resize(left, left, {}, .5, .5, INTER_AREA);
+    resize(right, right, {}, .5, .5, INTER_AREA);
+    return result;
+}
+
 void LocalPoseTracker::reset() {
     current = {};
+    coarse_detection = compact = false;
     anchor = {};
     shift = {};
     speed_envelope = 0;
@@ -206,8 +227,13 @@ void LocalPoseTracker::start(const Output& origin, const Rig& rig, const Matx33d
     anchor = {};
     const int minimum = adjacent ? 12 : anchor_minimum;
     Pixels corners;
-    goodFeaturesToTrack(left[0], corners, revisit ? 400 : (adjacent ? 280 : 240), revisit ? .004 : .005,
-                        revisit ? 14 : 11, noArray(), 5);
+    const int count = revisit ? (compact ? 180 : 400) : (compact ? 96 : (adjacent ? 280 : 240));
+    const double quality = revisit ? .004 : .005;
+    const double spacing = revisit ? 14 : 11;
+    if (coarse_detection)
+        recovery_corners(left[0], corners, count, spacing, &left, quality);
+    else
+        goodFeaturesToTrack(left[0], corners, count, quality, spacing, noArray(), 5);
     if (corners.size() < minimum)
         return;
     const auto cloud = depths(rig, left, right, corners, adjacent || revisit, revisit);
@@ -252,7 +278,7 @@ bool LocalPoseTracker::measure(const Rig& rig, const Matx33d& R_wi, const Pyrami
         H = rig.K[0] * prior * rig.K[0].inv();
         Mat image;
         warpPerspective(left[0], image, H, left[0].size(), INTER_LINEAR | WARP_INVERSE_MAP);
-        buildOpticalFlowPyramid(image, aligned, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
+        xingji::sensing::detail::gray_pyramid(image, aligned, patch, 3);
         perspectiveTransform(initial, initial, H.inv());
     }
     Pixels tracked(initial.begin(), initial.end());
@@ -341,7 +367,10 @@ const LocalPoseTracker::Output& LocalPoseTracker::update(const Rig& rig, double 
     const double dt = stamp - current.stamp;
     if (!(dt > 0 && dt <= .075) || !std::isfinite(speed)) {
         speed_envelope = 0;
-        active_until = -1;
+        // The compact tracker is explicitly armed on each selected exposure.
+        // A new reference must not spend its first frame resetting that request.
+        if (!compact)
+            active_until = -1;
         anchor = {};
         recent_left.clear();
         recent_right.clear();
@@ -364,8 +393,8 @@ const LocalPoseTracker::Output& LocalPoseTracker::update(const Rig& rig, double 
     // Use raw, timestamp-matched stereo only. Preserve the offset on
     // fallback so a missing match cannot undo earlier corrections.
     Pyramid l, r;
-    buildOpticalFlowPyramid(left, l, patch, 2, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
-    buildOpticalFlowPyramid(right, r, patch, 2, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
+    xingji::sensing::detail::gray_pyramid(left, l, patch, 2);
+    xingji::sensing::detail::gray_pyramid(right, r, patch, 2);
     // This is a slow-motion channel. Keep the VIO increment on
     // geometric disagreement, large steps, or insufficient image coverage.
     auto try_anchor = [&] {
@@ -382,13 +411,18 @@ const LocalPoseTracker::Output& LocalPoseTracker::update(const Rig& rig, double 
         shift = candidate - p;
         return true;
     };
-    if (!try_anchor() && anchor.stamp >= 0 && !recent_left.empty() && anchor.stamp != previous.stamp) {
+    if (!try_anchor() && !compact && anchor.stamp >= 0 && !recent_left.empty() &&
+        anchor.stamp != previous.stamp) {
         // The old anchor may have left the field of view. Retry once
         // against the previous local estimate, never a future frame.
         start(previous, rig, last_rotation, recent_left, recent_right);
         try_anchor();
     }
-    if (!current.matched || norm(current.position - anchor.position) >= .10)
+    // In budgeted mode a failed measurement cannot trigger a second
+    // full solve. Seed the next exposure instead of retrying old images.
+    if (compact && anchor.stamp >= 0 && !current.matched)
+        anchor = {};
+    else if (!current.matched || norm(current.position - anchor.position) >= .10)
         start(current, rig, R_wi, l, r);
     last_rotation = R_wi;
     recent_left = l;
@@ -421,6 +455,28 @@ void MotionPoseTracker::observe_bearing(const LocalPoseTracker::Rig& rig, const 
     last_flow_image = filtered;
 }
 
+// A correction is a world-frame offset at the original observation time.
+// Keep both confirmation and expiry on sensor time, even for background work.
+void MotionPoseTracker::accept_revisit(const TurnResult& match) {
+    if (!match.inliers || match.reference != turn.key.anchor.stamp || norm(match.shift - turn.shift) >= .45 ||
+        !(match.stamp > turn.candidate))
+        return;
+    corrected.turn_inliers = match.inliers;
+    if (turn.candidate >= 0 && match.stamp - turn.candidate < .28 &&
+        norm(match.shift - turn.proposed) < .045 && std::abs(match.yaw - turn.proposed_yaw) < .012) {
+        const Vec3d target = .5 * (match.shift + turn.proposed);
+        const double angle = .5 * (match.yaw + turn.proposed_yaw);
+        turn.target = (norm(target - turn.shift) > .04 || norm(turn.shift) > .01) ? target : turn.shift;
+        turn.target_yaw =
+            (std::abs(angle - turn.yaw) > .010 || std::abs(turn.yaw) > .003) ? .5 * angle : turn.yaw;
+        turn.confirmed = match.stamp;
+        corrected.turn_confirmed = true;
+    }
+    turn.candidate = match.stamp;
+    turn.proposed = match.shift;
+    turn.proposed_yaw = match.yaw;
+}
+
 // Re-observe a quiet stereo keyframe after rapid, predominantly rotational
 // motion. The predicted pose only seeds LK. Both directions are independently
 // triangulated and solved, and two exposures must agree before moving the output.
@@ -429,6 +485,30 @@ void MotionPoseTracker::recover_turn(const LocalPoseTracker::Rig& rig, const Sam
     const double t = current.stamp;
     corrected = current;
     auto& key = turn.key;
+    using Perf = xingji::sensing::FramePerformance;
+    auto* timing = Perf::current();
+    TurnResult completed;
+    if (turn_job.valid() && turn_job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            auto result = turn_job.get();
+            const bool anchor = result.reference < 0;
+            if (timing)
+                timing->spans.push_back(
+                    {anchor ? "turn_anchor_background" : "turn_match_background", result.begin, result.end});
+            const double age = t - result.stamp;
+            if (turn.awaiting_result && result.stamp == turn.last_check && age > 0) {
+                if (anchor && age <= .15)
+                    key = std::move(result.tracker);
+                else if (!anchor && age <= .075)
+                    completed = std::move(result);
+            }
+        } catch (const std::exception& e) {
+            PRINT_WARNING(XINGJI_TEXT("Skipping turn observation: %s\n", "跳过转动观测：%s\n"), e.what());
+        }
+        turn.awaiting_result = false;
+    }
+    if (sample.defer_revisit)
+        turn.last_backlog = t;
     const bool continuous = gyro && dt >= .01 && dt <= .05 && !left.empty() && left.size() == right.size() &&
                             left.type() == CV_8UC1 && right.type() == CV_8UC1;
     const double speed = norm(sample.velocity);
@@ -443,6 +523,7 @@ void MotionPoseTracker::recover_turn(const LocalPoseTracker::Rig& rig, const Sam
         (key.anchor.stamp >= 0 &&
          (t - key.anchor.stamp > 90. || norm(current.position - key.anchor.position) > 5.))) {
         key.reset();
+        turn.awaiting_result = false;
         turn.still = 0;
         turn.last_turn = turn.last_check = turn.candidate = turn.confirmed = -1;
         turn.target = turn.shift;
@@ -452,62 +533,86 @@ void MotionPoseTracker::recover_turn(const LocalPoseTracker::Rig& rig, const Sam
         turn.still = quiet ? turn.still + dt : 0.;
         if (!near_identity(*gyro, .13) && key.anchor.stamp >= 0)
             turn.last_turn = t;
+        const bool eligible = key.anchor.stamp >= 0 && turn.last_turn >= 0 && t - turn.last_turn < 5. &&
+                              norm(current.position - key.anchor.position) < .85 && speed < .8 &&
+                              near_identity(*gyro, .26) &&
+                              near_identity(sample.R_wi.t() * key.anchor.R_wi, .7);
+        if (eligible && completed.inliers && completed.stamp >= turn.last_turn)
+            accept_revisit(completed);
+
         const bool store =
             key.anchor.stamp < 0 && turn.still >= .18 && (turn.last_check < 0 || t - turn.last_check >= .5);
         const bool check =
-            key.anchor.stamp >= 0 && turn.last_turn >= 0 && t - turn.last_turn < 5. &&
-            norm(current.position - key.anchor.position) < .85 && speed < .8 && near_identity(*gyro, .26) &&
-            near_identity(sample.R_wi.t() * key.anchor.R_wi, .7) &&
-            t - turn.last_check >= (turn.confirmed >= 0 && t - turn.confirmed < .8 ? .10 : .03);
-        // A revisit is optional. While behind, keep tracking every frame and
-        // applying confirmed corrections, but wait to launch a new stereo search.
-        if ((store || check) && !sample.defer_revisit) {
-            using Perf = xingji::sensing::FramePerformance;
-            auto* timing = Perf::current();
+            eligible && t - turn.last_check >= (turn.confirmed >= 0 && t - turn.confirmed < .8 ? .10 : .03);
+        if ((store || check) && !sample.defer_revisit && !turn_job.valid()) {
             const auto begin = timing ? Perf::Clock::now() : Perf::Time{};
             turn.last_check = t;
-            Pyramid l, r;
-            buildOpticalFlowPyramid(left, l, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
-            buildOpticalFlowPyramid(right, r, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
-            if (store) {
-                LocalPoseTracker::Output origin;
-                origin.stamp = t;
-                origin.position = current.position + turn.shift;
-                key.revisit = true;
-                key.start(origin, rig, yaw * sample.R_wi, l, r);
-            } else {
-                Vec3d estimate = current.position + turn.shift;
-                Matx33d relative;
-                if (key.measure(rig, yaw * sample.R_wi, l, r, estimate, &relative)) {
-                    const Vec3d diff = estimate - current.position;
-                    Vec3d residual;
-                    Rodrigues(key.anchor.R_wi * relative * sample.R_wi.t(), residual);
-                    if (norm(diff - turn.shift) < .45 && norm(residual) < .055) {
-                        corrected.turn_inliers = key.current.inliers;
-                        if (turn.candidate >= 0 && t - turn.candidate < .28 &&
-                            norm(diff - turn.proposed) < .045 &&
-                            std::abs(residual[2] - turn.proposed_yaw) < .012) {
-                            const Vec3d target = .5 * (diff + turn.proposed);
-                            const double angle = .5 * (residual[2] + turn.proposed_yaw);
-                            turn.target = (norm(target - turn.shift) > .04 || norm(turn.shift) > .01)
-                                              ? target
-                                              : turn.shift;
-                            // The anchor also has yaw uncertainty. Split the disagreement
-                            // rather than transferring the entire anchor error to the output.
-                            turn.target_yaw = (std::abs(angle - turn.yaw) > .010 || std::abs(turn.yaw) > .003)
-                                                  ? .5 * angle
-                                                  : turn.yaw;
-                            turn.confirmed = t;
-                            corrected.turn_confirmed = true;
+            const bool compact = sample.compact_revisit;
+            const bool coarse = compact || (turn.last_backlog >= 0 && t - turn.last_backlog < 1.);
+            // A worker may read only the captured exposure, calibration and
+            // anchor. All confirmation, invalidation and output stay ordered.
+            auto work = [store, rig, left, right, compact, coarse, t, attitude = sample.R_wi,
+                         rotation = yaw * sample.R_wi, position = current.position, shift = turn.shift,
+                         reference = key]() mutable {
+                TurnResult result;
+                result.begin = Perf::Clock::now();
+                result.stamp = t;
+                Mat a = left, b = right;
+                const auto model = compact ? LocalPoseTracker::recovery_pair(rig, a, b) : rig;
+                Pyramid l, r;
+                xingji::sensing::detail::gray_pyramid(a, l, patch, 3);
+                xingji::sensing::detail::gray_pyramid(b, r, patch, 3);
+                if (store) {
+                    LocalPoseTracker::Output origin;
+                    origin.stamp = t;
+                    origin.position = position + shift;
+                    auto& tracker = result.tracker;
+                    tracker.revisit = true;
+                    tracker.compact = compact;
+                    tracker.coarse_detection = coarse;
+                    tracker.start(origin, model, rotation, l, r);
+                } else {
+                    result.reference = reference.anchor.stamp;
+                    Vec3d estimate = position + shift;
+                    Matx33d relative;
+                    if (reference.measure(model, rotation, l, r, estimate, &relative)) {
+                        const Vec3d diff = estimate - position;
+                        Vec3d residual;
+                        Rodrigues(reference.anchor.R_wi * relative * attitude.t(), residual);
+                        if (norm(diff - shift) < .45 && norm(residual) < .055) {
+                            result.inliers = reference.current.inliers;
+                            result.shift = diff;
+                            result.yaw = residual[2];
                         }
-                        turn.candidate = t;
-                        turn.proposed = diff;
-                        turn.proposed_yaw = residual[2];
                     }
                 }
+                result.end = Perf::Clock::now();
+                return result;
+            };
+            const bool background = sample.async_revisit && left.u && right.u;
+            if (background) {
+                try {
+                    if (!turn_worker)
+                        turn_worker = std::make_unique<SingleWorker<TurnResult>>();
+                    turn_job = turn_worker->submit(std::packaged_task<TurnResult()>(std::move(work)));
+                    turn.awaiting_result = true;
+                } catch (const std::system_error& e) {
+                    PRINT_WARNING(
+                        XINGJI_TEXT("Cannot queue turn observation: %s\n", "无法启动转动观测任务：%s\n"),
+                        e.what());
+                }
+            } else {
+                auto result = work();
+                if (store)
+                    key = std::move(result.tracker);
+                else
+                    accept_revisit(result);
             }
-            if (timing)
-                timing->spans.push_back({store ? "turn_anchor" : "turn_match", begin, Perf::Clock::now()});
+            if (timing) {
+                const char* name = store ? (background ? "turn_anchor_submit" : "turn_anchor")
+                                         : (background ? "turn_match_submit" : "turn_match");
+                timing->spans.push_back({name, begin, Perf::Clock::now()});
+            }
         }
         // Apply a short-lived target at a bounded rate. Strong rotation
         // suspends the correction, and a timing gap drops its history.
@@ -564,8 +669,8 @@ const MotionPoseTracker::Output& MotionPoseTracker::update(const LocalPoseTracke
     if (moving >= 4 && gyro && dt >= .01 && dt <= .05 && !base.matched && speed > .45 && speed < 12. &&
         !left.empty() && left.size() == right.size() && left.type() == CV_8UC1 && right.type() == CV_8UC1) {
         Pyramid l, r;
-        buildOpticalFlowPyramid(left, l, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
-        buildOpticalFlowPyramid(right, r, patch, 3, false, BORDER_REFLECT_101, BORDER_CONSTANT, false);
+        xingji::sensing::detail::gray_pyramid(left, l, patch, 3);
+        xingji::sensing::detail::gray_pyramid(right, r, patch, 3);
         vision.adjacent = true;
         Matx33d R;
         if (vision.anchor.stamp == current.stamp && current.stamp >= 0 &&

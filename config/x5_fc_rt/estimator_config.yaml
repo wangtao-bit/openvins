@@ -77,12 +77,12 @@ use_klt: true # if true we will use KLT, otherwise use a ORB descriptor + robust
 stereo_epipolar_filter: true
 # E1: reacquire missing right observations of stable left tracks after the D gate.
 stereo_recovery: true
-# E2: opt-in guided matching and sparse-track replenishment; benchmark X5 timing before enabling.
+# Legacy global guided replenishment conflicts with rotation patches. E27 only guides repair.
 stereo_guided_recovery: false
 # E12: warp temporal patches on rapid turns.
 stereo_rotation_patch: true
 single_track_step_m: 0.05 # E14: downweight unusually large single-feature MSCKF updates
-# E3 requires guided recovery. Keep it off for the X5 bench profiles.
+# E3 switches the global detector. E27 shares a separate repair budget across both eyes.
 stereo_bidirectional_recovery: false
 # E5/E7: early stereo support and a new-landmark budget during confirmed recovery.
 stereo_early_update: true
@@ -120,6 +120,8 @@ stereo_travel_pose: true
 stereo_travel_robust: true
 stereo_turn_recovery: true
 stereo_adaptive_motion: true
+# E27: guided bidirectional repair on weak frames only, bounded recovery at 30 Hz.
+stereo_budgeted_recovery: true
 
 # aruco tag tracker for the system
 # DICT_6X6_1000 from https://chev.me/arucogen/

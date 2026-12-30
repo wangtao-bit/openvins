@@ -27,11 +27,14 @@
 #include "xingji/tracking/contrast_controller.hpp"
 #include "xingji/tracking/temporal_stereo_merge.hpp"
 #include <unordered_set>
-#include <condition_variable>
+#include "xingji/support/single_worker.hpp"
 #include <future>
+#include <optional>
 #include <thread>
 #include "xingji/tracking/keypoint_rays.hpp"
 #include "xingji/tracking/rotation_patch.hpp"
+#include "xingji/tracking/sparse_flow.hpp"
+#include "xingji/tracking/gray_pyramid.hpp"
 #ifdef XINGJI_REPLAY
 #include "xingji/diagnostics/match_probe.hpp"
 #endif
@@ -49,39 +52,8 @@ using namespace xingji::sensing;
 namespace {
 // One reusable partner for the ordered estimator. No frame queue here: each
 // invocation joins both temporal LK jobs before feature IDs or state are updated.
-class StereoPartner {
+class StereoPartner : public xingji::SingleWorker<void> {
 public:
-    StereoPartner()
-        : worker([this] {
-              std::unique_lock<std::mutex> lock(mutex);
-              while (true) {
-                  wake.wait(lock, [&] { return stop || pending.valid(); });
-                  if (stop)
-                      return;
-                  auto next = std::move(pending);
-                  lock.unlock();
-                  next();
-                  lock.lock();
-              }
-          }) {}
-    ~StereoPartner() {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            stop = true;
-        }
-        wake.notify_one();
-        worker.join();
-    }
-    // The owner has consumed the preceding result before submitting another job.
-    std::future<void> submit(std::packaged_task<void()> right) {
-        auto done = right.get_future();
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            pending = std::move(right);
-        }
-        wake.notify_one();
-        return done;
-    }
     template <typename Fn> void both(Fn&& run) {
         auto done = submit(std::packaged_task<void()>([&] { run(cv::Range(1, 2)); }));
         try {
@@ -92,13 +64,6 @@ public:
         }
         done.get();
     }
-
-private:
-    std::mutex mutex;
-    std::condition_variable wake;
-    bool stop = false;
-    std::packaged_task<void()> pending;
-    std::thread worker;
 };
 
 double epipolar_px(const Eigen::Matrix3d& E, const cv::Matx33d& K, cv::Point2f left, cv::Point2f right) {
@@ -199,7 +164,7 @@ struct ReplenishResult {
     double stamp;
     size_t left, right, first_id, last_id;
     int quota;
-    bool profiled, filtered, guided;
+    bool profiled, filtered, guided, reduced;
     std::vector<size_t> source_left, source_right, left_ids, right_ids;
     std::vector<cv::KeyPoint> left_pts, right_pts;
     FramePerformance timing;
@@ -234,9 +199,16 @@ void OpticalFlowTracker::prepare(const ImageBatch& message, PreparedStereoFrame&
         }
     };
     FrameTimer prep(FramePerformance::current(), &FramePerformance::preprocess_ms, "preprocess");
-    out.raw_weight = equalization && histogram_method == HistogramMethod::HISTOGRAM
-                         ? equalization->update(message.timestamp, message.images)
-                         : 0.;
+    std::array<std::optional<GrayHistogram>, 2> hist;
+    out.raw_weight = 0;
+    if (equalization && histogram_method == HistogramMethod::HISTOGRAM) {
+        if (count == 2) {
+            for_each_eye([&](size_t i) { hist[i].emplace(message.images[i]); });
+            out.raw_weight = equalization->weight(message.timestamp, *hist[0], *hist[1]);
+        } else {
+            equalization->update(message.timestamp, message.images);
+        }
+    }
     for_each_eye([&](size_t i) {
         auto& img = out.gray[i];
         if (histogram_method == HistogramMethod::HISTOGRAM) {
@@ -244,7 +216,10 @@ void OpticalFlowTracker::prepare(const ImageBatch& message, PreparedStereoFrame&
             if (out.raw_weight == 1.) {
                 raw.copyTo(img);
             } else {
-                cv::equalizeHist(raw, img);
+                if (count == 2 && hist[i])
+                    hist[i]->equalize(raw, img);
+                else
+                    cv::equalizeHist(raw, img);
                 if (out.raw_weight > 0)
                     cv::addWeighted(raw, out.raw_weight, img, 1. - out.raw_weight, 0, img);
             }
@@ -255,8 +230,7 @@ void OpticalFlowTracker::prepare(const ImageBatch& message, PreparedStereoFrame&
     });
     prep.stop();
     FrameTimer pyramid(FramePerformance::current(), &FramePerformance::pyramid_ms, "pyramid");
-    for_each_eye(
-        [&](size_t i) { cv::buildOpticalFlowPyramid(out.gray[i], out.pyramids[i], win_size, pyr_levels); });
+    for_each_eye([&](size_t i) { detail::gray_pyramid(out.gray[i], out.pyramids[i], win_size, pyr_levels); });
     pyramid.stop();
 }
 
@@ -465,6 +439,7 @@ void OpticalFlowTracker::track_pair(const ImageBatch& message, size_t msg_id_lef
         last_ordered_stereo_time = message.timestamp;
     const bool enable_recovery = ordered_pipeline && prepared.recover_stereo && filter_stereo && essential;
     prepared.turn_quota = 0;
+    prepared.stereo_pairs = 0;
     const bool monitor_turn = enable_recovery && prepared.turn_recovery && prepared.rotation_patch;
     const bool turning = monitor_turn && rotations.size() == 2 && detail::rapid_patch_rotation(rotations[0]);
     if (!monitor_turn || rotations.size() != 2 ||
@@ -565,9 +540,13 @@ void OpticalFlowTracker::track_pair(const ImageBatch& message, size_t msg_id_lef
     auto ids_left_old = ids_last[cam_id_left];
     auto ids_right_old = ids_last[cam_id_right];
     const size_t before_topoff = currid.load();
-    // Reserve extra corners only after several consecutive sparse, rapid
-    // turns. A background result made with another quota cannot be reused.
-    if (turning && turn_hold > 0) {
+    // Do not repeat an already scheduled top-off on a load transition.
+    // Only the quota is elastic. Source IDs, exposure and geometry still
+    // have to match exactly before adopting any background measurements.
+    const int reduced_quota = std::min(num_features, std::max(40, num_features * 2 / 3));
+    if (prepared.catch_up)
+        detector.base_features = reduced_quota;
+    else if (turning && turn_hold > 0) {
         detector.base_features = num_features + std::min(30, num_features);
         prepared.turn_quota = detector.base_features;
     }
@@ -584,10 +563,12 @@ void OpticalFlowTracker::track_pair(const ImageBatch& message, size_t msg_id_lef
         window.max_ms = std::max(window.max_ms, join_ms);
         auto expected = work->first_id;
         if (ahead && work->stamp == previous_time && work->left == cam_id_left &&
-            work->right == cam_id_right && work->quota == detector.base_features &&
+            work->right == cam_id_right &&
+            (work->quota == detector.base_features || work->reduced || prepared.catch_up) &&
             work->profiled == (profile != nullptr) && work->filtered == filter_stereo &&
             work->guided == detector.guided && work->source_left == ids_left_old &&
             work->source_right == ids_right_old && currid.compare_exchange_strong(expected, work->last_id)) {
+            prepared.turn_quota = work->quota > num_features ? work->quota : 0;
             pts_left_old.swap(work->left_pts);
             pts_right_old.swap(work->right_pts);
             ids_left_old.swap(work->left_ids);
@@ -838,8 +819,10 @@ void OpticalFlowTracker::track_pair(const ImageBatch& message, size_t msg_id_lef
     }
     good_right.resize(kept_right);
     good_ids_right.resize(kept_right);
-    if (enable_recovery)
+    if (enable_recovery) {
         recover_stereo(message, prepared, good_left, good_ids_left, good_right, good_ids_right);
+        prepared.stereo_pairs = previous_pairs;
+    }
 
     if (monitor_turn) {
         sparse_turns = turning && previous_pairs < 4 ? std::min(sparse_turns + 1, 3) : 0;
@@ -881,7 +864,10 @@ void OpticalFlowTracker::track_pair(const ImageBatch& message, size_t msg_id_lef
         w->right = cam_id_right;
         // Predict the next quota with the latest gyro. The serial consumer
         // checks it again against the next measurement before accepting IDs.
-        detector.base_features = num_features + (turning && turn_hold > 0 ? std::min(30, num_features) : 0);
+        w->reduced = prepared.catch_up;
+        detector.base_features =
+            w->reduced ? reduced_quota
+                       : num_features + (turning && turn_hold > 0 ? std::min(30, num_features) : 0);
         w->quota = detector.base_features;
         w->first_id = currid.load();
         w->profiled = profile != nullptr;
@@ -918,7 +904,8 @@ void OpticalFlowTracker::track_pair(const ImageBatch& message, size_t msg_id_lef
 void OpticalFlowTracker::recover_stereo(const ImageBatch& message, const PreparedStereoFrame& prepared,
                                         std::vector<cv::KeyPoint>& left, std::vector<size_t>& left_ids,
                                         std::vector<cv::KeyPoint>& right, std::vector<size_t>& right_ids) {
-    constexpr size_t trigger = 10, target = 20, budget = 15;
+    constexpr size_t trigger = 10, target = 20;
+    const size_t budget = prepared.catch_up ? 4 : (prepared.guided_repair ? 10 : 15);
     auto* profile = FramePerformance::current();
     FrameTimer timer(profile, &FramePerformance::stereo_recovery_ms, "stereo_recovery");
     ++recovery_frame;
@@ -941,7 +928,7 @@ void OpticalFlowTracker::recover_stereo(const ImageBatch& message, const Prepare
             return;
         }
         const auto& mask = message.masks[eye];
-        if ((prepared.guided_recovery || track.age >= 3) &&
+        if ((prepared.guided_repair || prepared.guided_recovery || track.age >= 3) &&
             detail::measured_pixel(p, message.images[eye].size()) &&
             (mask.empty() || mask.at<uchar>(int(p.y), int(p.x)) <= 127))
             candidates.push_back({eye, i, id});
@@ -951,7 +938,7 @@ void OpticalFlowTracker::recover_stereo(const ImageBatch& message, const Prepare
     // On a first dip from healthy stereo, preserve left-track priority if the
     // left candidates alone can fill the target. Otherwise search both ways now.
     const bool transient = previous_pairs >= target && pairs < trigger && pairs + candidates.size() >= target;
-    if (prepared.bidirectional_recovery && !transient) {
+    if (prepared.guided_repair || (prepared.bidirectional_recovery && !transient)) {
         for (size_t i = 0; i < right.size(); ++i)
             if (!current.count(right_ids[i]))
                 consider(1, i, right_ids[i], right[i].pt, false);
@@ -970,6 +957,15 @@ void OpticalFlowTracker::recover_stereo(const ImageBatch& message, const Prepare
         const auto &x = recovery_tracks.at(a.id), &y = recovery_tracks.at(b.id);
         return x.last_attempt != y.last_attempt ? x.last_attempt < y.last_attempt : x.age > y.age;
     });
+    // Share the cap between directions, even when the left eye alone fills it.
+    if (prepared.guided_repair && candidates.size() > budget) {
+        const auto middle = std::stable_partition(candidates.begin(), candidates.end(),
+                                                  [](const Candidate& c) { return c.eye == 0; });
+        const size_t left_count = middle - candidates.begin();
+        const size_t right_count = candidates.end() - middle;
+        const size_t take_left = std::min(left_count, budget - std::min(budget / 2, right_count));
+        std::rotate(candidates.begin() + take_left, middle, middle + (budget - take_left));
+    }
     candidates.resize(std::min(budget, candidates.size()));
     std::vector<size_t> indices[2];
     for (auto c : candidates)
@@ -1003,7 +999,7 @@ void OpticalFlowTracker::recover_eye(const ImageBatch& message, const PreparedSt
         t = (-R * t).eval();
     }
     auto &cam_l = *camera_calib.at(l), &cam_r = *camera_calib.at(r);
-    const bool guided = prepared.guided_recovery;
+    const bool guided = prepared.guided_recovery || prepared.guided_repair;
     if (profile)
         profile->stereo_recovery_attempted += candidates.size();
     std::vector<cv::Point2f> from, to, reverse_from, back;
@@ -1025,7 +1021,7 @@ void OpticalFlowTracker::recover_eye(const ImageBatch& message, const PreparedSt
     const int levels = guided ? 1 : pyr_levels, flags = guided ? cv::OPTFLOW_USE_INITIAL_FLOW : 0;
     const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
     std::vector<uchar> ok;
-    cv::calcOpticalFlowPyrLK(lp, rp, from, to, ok, cv::noArray(), win_size, levels, criteria, flags);
+    detail::sparse_flow(lp, rp, from, to, ok, cv::noArray(), win_size, levels, criteria, flags);
     std::vector<size_t> reverse_indices;
     for (size_t j = 0; j < to.size(); ++j) {
         if (!ok[j] || !allowed(1 - source, to[j]) || (guided && cv::norm(to[j] - seeds[j]) > 3))
@@ -1037,8 +1033,7 @@ void OpticalFlowTracker::recover_eye(const ImageBatch& message, const PreparedSt
     }
     if (reverse_from.empty())
         return;
-    cv::calcOpticalFlowPyrLK(rp, lp, reverse_from, back, ok, cv::noArray(), win_size, levels, criteria,
-                             flags);
+    detail::sparse_flow(rp, lp, reverse_from, back, ok, cv::noArray(), win_size, levels, criteria, flags);
     for (size_t k = 0; k < back.size() && pairs < target; ++k) {
         const size_t j = reverse_indices[k], i = selected[j];
         if (!ok[k] || !allowed(source, back[k]) || cv::norm(back[k] - from[j]) > 1.0)
@@ -1374,16 +1369,16 @@ void StereoDetector::run(const std::vector<cv::Mat>& img0pyr, const std::vector<
                 if (!src.empty()) {
                     const auto seeds = dst;
                     std::vector<uchar> valid;
-                    cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, src, dst, valid, cv::noArray(), win_size, 1,
-                                             term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+                    detail::sparse_flow(img0pyr, img1pyr, src, dst, valid, cv::noArray(), win_size, 1,
+                                        term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
                     for (size_t j = 0; j < indices.size(); ++j) {
                         pts1_new[indices[j]] = dst[j];
                         mask[indices[j]] = valid[j] && cv::norm(dst[j] - seeds[j]) <= 3;
                     }
                 }
             } else {
-                cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0_new, pts1_new, mask, cv::noArray(), win_size,
-                                         pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+                detail::sparse_flow(img0pyr, img1pyr, pts0_new, pts1_new, mask, cv::noArray(), win_size,
+                                    pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
             }
             match.stop();
 #ifdef XINGJI_REPLAY
@@ -1626,14 +1621,14 @@ void OpticalFlowTracker::match_tracks(const std::vector<cv::Mat>& img0pyr,
             patches(0, pts0.size());
         }
     } else {
-        cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, cv::noArray(), window, levels,
-                                 term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        detail::sparse_flow(img0pyr, img1pyr, pts0, pts1, mask_klt, cv::noArray(), window, levels, term_crit,
+                            cv::OPTFLOW_USE_INITIAL_FLOW);
     }
     if (guided) {
         auto back = pts0;
         std::vector<uchar> reverse;
-        cv::calcOpticalFlowPyrLK(img1pyr, img0pyr, pts1, back, reverse, cv::noArray(), window, 1, term_crit,
-                                 cv::OPTFLOW_USE_INITIAL_FLOW);
+        detail::sparse_flow(img1pyr, img0pyr, pts1, back, reverse, cv::noArray(), window, 1, term_crit,
+                            cv::OPTFLOW_USE_INITIAL_FLOW);
         for (size_t i = 0; i < pts0.size(); ++i)
             mask_klt[i] = mask_klt[i] && reverse[i] && cv::norm(back[i] - pts0[i]) <= 1.5;
     }

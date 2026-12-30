@@ -240,9 +240,6 @@ void ConstraintUpdate::update(std::shared_ptr<FilterState> state,
         // Convert our feature into our current format
         ObservationMath::LinearizedTrack feat;
         feat.featid = (*it2)->featid;
-        feat.uvs = (*it2)->uvs;
-        feat.uvs_norm = (*it2)->uvs_norm;
-        feat.timestamps = (*it2)->timestamps;
 
         // If we are using single inverse depth, then it is equivalent to using the msckf inverse depth
         feat.feat_representation = state->_options.feat_rep_msckf;
@@ -271,7 +268,7 @@ void ConstraintUpdate::update(std::shared_ptr<FilterState> state,
         // Get the Jacobian for this feature
         xingji::sensing::FrameTimer jac(xingji::sensing::FramePerformance::current(),
                                         &xingji::sensing::FramePerformance::msckf_jacobian_ms);
-        ObservationMath::get_feature_jacobian_full(state, feat, H_f, H_x, res, Hx_order);
+        ObservationMath::get_feature_jacobian_full(state, feat, **it2, H_f, H_x, res, Hx_order);
 
         if (auto* t = FilterTrace::current())
             t->reprojection(res.squaredNorm(), res.rows());

@@ -20,7 +20,7 @@ public:
             auto end = id.data() + id.size();
             auto result = std::from_chars(id.data() + 1, end, n);
             if (result.ec == std::errc{} && result.ptr == end &&
-                ((n >= 1 && n <= 15) || (n >= 18 && n <= 26)))
+                ((n >= 1 && n <= 15) || (n >= 18 && n <= 27)))
                 return {'E', n, false};
         }
         throw std::invalid_argument("Unknown replay profile: " + std::string(id));
@@ -59,6 +59,7 @@ public:
         cfg.stereo_travel_robust = has(24);
         cfg.stereo_turn_recovery = has(25);
         cfg.stereo_adaptive_motion = has(26);
+        cfg.stereo_budgeted_recovery = has(27);
     }
 
 private:

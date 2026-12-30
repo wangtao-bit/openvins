@@ -23,8 +23,10 @@ inline bool track_rotation_patch(CameraModel& cam, const Eigen::Matrix3d& R, con
     constexpr float limit = 40.f;
     if (left.empty() || right.empty() || max_level < 0)
         return false;
-    // buildOpticalFlowPyramid stores a derivative image after every intensity image.
-    const int levels = std::min(max_level, int((std::min(left.size(), right.size()) - 1) / 2));
+    // Accept both intensity-only pyramids and OpenCV's interleaved gradients.
+    const auto stride = [](const auto& p) { return p.size() > 1 && p[1].type() == CV_16SC2 ? 2 : 1; };
+    const int ls = stride(left), rs = stride(right);
+    const int levels = std::min({max_level, int(left.size() - 1) / ls, int(right.size() - 1) / rs});
     // Check the actual coordinates too. Adding r to a float just below a
     // power of two can round the last bilinear sample onto the image border.
     auto inside = [=](cv::Point2f t, const cv::Mat& m) {
@@ -59,7 +61,7 @@ inline bool track_rotation_patch(CameraModel& cam, const Eigen::Matrix3d& R, con
         return (a[0] + fx * (a[1] - a[0])) * (1.f - fy) + (b[0] + fx * (b[1] - b[0])) * fy;
     };
     for (int l = levels; l >= 0; --l) {
-        const auto &a = left.at(l * 2), &b = right.at(l * 2);
+        const auto &a = left.at(l * ls), &b = right.at(l * rs);
         if (a.type() != CV_8UC1 || b.type() != CV_8UC1)
             return false;
         const float s = 1.f / (1 << l);

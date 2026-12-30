@@ -121,6 +121,9 @@ void FusionEngine::process_frontend(const xingji::sensing::ImageBatch& message_c
         prepared->rotation_patch = prepared->filter_stereo && params.stereo_rotation_patch;
         prepared->turn_recovery = prepared->rotation_patch && params.stereo_turn_recovery;
         prepared->recover_stereo = prepared->filter_stereo && params.stereo_recovery;
+        prepared->catch_up = params.stereo_budgeted_recovery && prepared->recover_stereo && pending_pairs > 0;
+        prepared->guided_repair =
+            params.stereo_budgeted_recovery && prepared->recover_stereo && stationary.needs_stereo_repair();
         prepared->guided_recovery = prepared->recover_stereo && params.stereo_guided_recovery;
         prepared->bidirectional_recovery = prepared->guided_recovery && params.stereo_bidirectional_recovery;
         if (prepared->recover_stereo) {
@@ -139,7 +142,8 @@ void FusionEngine::process_frontend(const xingji::sensing::ImageBatch& message_c
     const bool monitor =
         params.stationary_recovery && prepared && prepared->filter_stereo && message.sensor_ids.size() == 2;
     if (monitor) {
-        const auto event = stationary.begin_frame(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0));
+        const auto event = stationary.begin_frame(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0),
+                                                  pending_pairs > 0);
         if (event != ObservationMonitor::None) {
             FilterMath::add_bias_uncertainty(state, .01, .15);
             propagator->invalidate_cache();
@@ -158,6 +162,9 @@ void FusionEngine::process_frontend(const xingji::sensing::ImageBatch& message_c
         klt->track_images(message, bootstrap_complete, prepared);
     else
         feature_tracker->track_images(message);
+
+    if (monitor && params.stereo_budgeted_recovery)
+        stationary.set_stereo_quality(prepared->stereo_pairs, prepared->deadline);
 
     // Test only an adjacent, gyro-seeded pair in the ordered stereo pipeline.
     // Reading the existing normalized observations leaves the MSCKF tracks intact.

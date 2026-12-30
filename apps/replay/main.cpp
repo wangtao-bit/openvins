@@ -50,7 +50,7 @@ int main(int argc, char** argv) try {
         "Xingji VIO | ordered stereo replay\n"
         "Usage: xingji_replay CONFIG DATASET PROFILE OUTPUT [--rotate180] [--right-blackout] "
         "[--initial-state FILE | --start-frame INDEX] [--map-relocalization]\n"
-        "Profiles: A-D, E1G, E1-E15, E18-E26";
+        "Profiles: A-D, E1G, E1-E15, E18-E27";
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << usage << '\n';
         return 0;
